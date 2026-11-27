@@ -1068,20 +1068,33 @@ cargo test
 
 ---
 
+## Hardware Validation & Compatibility Matrix
+
+Every router integration in Rustrict is tested against continuous integration mock emulators (`tests/support/router_emulator`). Physical production validation requires explicit verification on target hardware:
+
+| Vendor | Model / Hardware | Firmware Version | API Transport | Tested Operations | Validation Result | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **OpenWrt** | Virtual (x86_64) / Generic | 23.05.x (nftables/fw4) | SSH / ubus JSON-RPC | Policy apply, timed watchdog, rollback | Emulator Validated | Production hardware pending |
+| **MikroTik** | RouterBOARD / CHR | RouterOS v7.12+ | HTTPS REST API | `/rest/ip/firewall/filter`, watchdog scripts | Emulator Validated | Production hardware pending |
+| **Ubiquiti** | UniFi Dream Machine / Console | UniFi OS 3.x+ / Network 7.x+ | HTTPS REST API | Traffic rules, client block, session auth | Emulator Validated | Production hardware pending |
+| **AVM** | FRITZ!Box 7530 / 7590 | FRITZ!OS 7.50+ | TR-064 HTTPS SOAP | `X_AVM-DE_HostFilter` pause/resume | Emulator Validated | Dual-stack IPv6 unblocked by AVM TR-064 |
+
+---
+
 ## External Dependencies
 
 | Dependency | Type | Purpose |
 | :--- | :--- | :--- |
-| **WinDivert** (`WinDivert.dll`, `WinDivert64.sys`) | Kernel driver + DLL | Intercepts IPv4 packets at the `NETWORK_FORWARD` layer for bandwidth throttling and packet dropping. Dynamically loaded at runtime. |
-| **Npcap** (`wpcap.dll`) | User-mode DLL | Raw Layer 2 Ethernet frame transmission (`pcap_sendpacket`) for ARP spoofing, promiscuous packet capture (`pcap_open_live` / `pcap_next_ex`) for passive DHCP snooping. |
+| **WinDivert** (`WinDivert.dll`, `WinDivert64.sys`) | Kernel driver + DLL | Intercepts IPv4 packets at the `NETWORK_FORWARD` layer for bandwidth throttling and packet dropping. Dynamically loaded at runtime under LGPL-3.0. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). |
+| **Npcap** (`wpcap.dll`) | User-mode DLL | Raw Layer 2 Ethernet frame transmission (`pcap_sendpacket`) for ARP spoofing, promiscuous packet capture (`pcap_open_live` / `pcap_next_ex`) for passive DHCP snooping. See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). |
 | **Windows iphlpapi.dll** | System DLL | Native `SendARP` API for synchronous kernel-level ARP resolution during subnet scanning. |
 | **PowerShell** | System utility | Network interface discovery (`Get-NetRoute`, `Get-NetIPAddress`, `Get-NetAdapter`) and IP forwarding management (`Set-NetIPInterface`). |
 
 ---
 
-## License
+## License & Third-Party Notices
 
-Rustrict is released under a proprietary source-available license. See the [LICENSE](LICENSE) file for complete terms and conditions.
+Rustrict is released under a proprietary source-available license. See the [LICENSE](LICENSE) file for complete terms and conditions. Third-party components, including WinDivert (LGPL-3.0) and open-source crates, are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 Under this license, you are welcome to view, inspect, clone, compile, and run the software locally for personal, educational, research, and non-commercial evaluation purposes. Commercial exploitation, redistribution, embedding, and bundling into proprietary products or services are prohibited without prior written authorization.
 
