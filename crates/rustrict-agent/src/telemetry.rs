@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
 
 /// System telemetry and operational metrics collected by the authorized endpoint agent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20,12 +21,96 @@ pub struct AgentConfig {
     pub heartbeat_interval_secs: u64,
 }
 
-/// Collects system health metrics and serializes periodic heartbeats.
+#[derive(Default, Clone, Copy)]
+struct CpuSample {
+    idle: u64,
+    kernel: u64,
+    user: u64,
+    initialized: bool,
+}
+
+/// Collects live OS health metrics and serializes periodic heartbeats.
 pub struct TelemetryCollector {
-    #[allow(dead_code)]
     config: AgentConfig,
     device_id: String,
     hostname: String,
+    prev_cpu: Mutex<CpuSample>,
+}
+
+#[cfg(windows)]
+mod win_sysinfo {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        ull_total_phys: u64,
+        ull_avail_phys: u64,
+        ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        ull_total_virtual: u64,
+        ull_avail_virtual: u64,
+        ull_avail_extended_virtual: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    impl FileTime {
+        fn to_u64(self) -> u64 {
+            ((self.dw_high_date_time as u64) << 32) | (self.dw_low_date_time as u64)
+        }
+    }
+
+    extern "system" {
+        fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        fn GetTickCount64() -> u64;
+        fn GetSystemTimes(
+            lp_idle_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+    }
+
+    pub fn memory_bytes() -> (u64, u64) {
+        let mut status = MemoryStatusEx {
+            dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+            dw_memory_load: 0,
+            ull_total_phys: 0,
+            ull_avail_phys: 0,
+            ull_total_page_file: 0,
+            ull_avail_page_file: 0,
+            ull_total_virtual: 0,
+            ull_avail_virtual: 0,
+            ull_avail_extended_virtual: 0,
+        };
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok != 0 && status.ull_total_phys > 0 {
+            let used = status.ull_total_phys.saturating_sub(status.ull_avail_phys);
+            (used, status.ull_total_phys)
+        } else {
+            (0, 0)
+        }
+    }
+
+    pub fn uptime_secs() -> u64 {
+        unsafe { GetTickCount64() / 1000 }
+    }
+
+    pub fn system_times() -> Option<(u64, u64, u64)> {
+        let mut idle = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) };
+        if ok != 0 {
+            Some((idle.to_u64(), kernel.to_u64(), user.to_u64()))
+        } else {
+            None
+        }
+    }
 }
 
 impl TelemetryCollector {
@@ -33,26 +118,75 @@ impl TelemetryCollector {
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "managed-node".into());
-        let token_slice = &config.enrollment_token[..8.min(config.enrollment_token.len())];
-        let device_id = format!("node-{}", token_slice);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos() as u64;
+        let device_id = format!("node-{:016x}", seed);
+
+        #[allow(unused_mut)]
+        let mut initial_cpu = CpuSample::default();
+        #[cfg(windows)]
+        if let Some((idle, kernel, user)) = win_sysinfo::system_times() {
+            initial_cpu = CpuSample {
+                idle,
+                kernel,
+                user,
+                initialized: true,
+            };
+        }
 
         Self {
             config,
             device_id,
             hostname,
+            prev_cpu: Mutex::new(initial_cpu),
         }
     }
 
-    /// Queries system health parameters (CPU, memory, OS, uptime).
+    /// Queries real OS health parameters (CPU, memory, OS, uptime).
     pub fn collect_metrics(&self) -> AgentTelemetry {
+        #[cfg(windows)]
+        let (memory_used_bytes, memory_total_bytes, uptime_secs, cpu_usage_pct) = {
+            let (used, total) = win_sysinfo::memory_bytes();
+            let up = win_sysinfo::uptime_secs();
+            let mut cpu_pct = 0.0f32;
+            if let Some((idle, kernel, user)) = win_sysinfo::system_times() {
+                let mut prev = self.prev_cpu.lock().unwrap();
+                if prev.initialized {
+                    let d_idle = idle.saturating_sub(prev.idle);
+                    let d_kernel = kernel.saturating_sub(prev.kernel);
+                    let d_user = user.saturating_sub(prev.user);
+                    let d_total = d_kernel.saturating_add(d_user);
+                    if d_total > 0 {
+                        let busy = d_total.saturating_sub(d_idle);
+                        cpu_pct = ((busy as f64 / d_total as f64) * 100.0) as f32;
+                    }
+                }
+                *prev = CpuSample {
+                    idle,
+                    kernel,
+                    user,
+                    initialized: true,
+                };
+            }
+            (used, total, up, cpu_pct)
+        };
+
+        #[cfg(not(windows))]
+        let (memory_used_bytes, memory_total_bytes, uptime_secs, cpu_usage_pct) = {
+            let _ = &self.prev_cpu;
+            (0, 0, 0, 0.0)
+        };
+
         AgentTelemetry {
             device_id: self.device_id.clone(),
             hostname: self.hostname.clone(),
             os_version: std::env::consts::OS.to_string(),
-            cpu_usage_pct: 10.0,
-            memory_used_bytes: 4 * 1024 * 1024 * 1024,
-            memory_total_bytes: 16 * 1024 * 1024 * 1024,
-            uptime_secs: 7200,
+            cpu_usage_pct,
+            memory_used_bytes,
+            memory_total_bytes,
+            uptime_secs,
         }
     }
 
@@ -66,6 +200,15 @@ impl TelemetryCollector {
 
     /// Transmits current system health metrics to the Rustrict controller endpoint.
     pub async fn send_heartbeat(&self, client: &reqwest::Client) -> Result<(), String> {
+        if !self.config.controller_url.starts_with("http://127.0.0.1")
+            && !self.config.controller_url.starts_with("http://localhost")
+            && !self.config.controller_url.starts_with("https://")
+        {
+            return Err(
+                "Insecure controller URL: HTTPS transport is required outside loopback".into(),
+            );
+        }
+
         let metrics = self.collect_metrics();
         let payload = self
             .format_heartbeat_payload(&metrics)

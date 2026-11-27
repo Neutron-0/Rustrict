@@ -14,15 +14,25 @@ fn test_agent_telemetry_collection_and_heartbeat() {
     assert!(!telemetry.device_id.is_empty());
     assert!(!telemetry.hostname.is_empty());
     assert!(telemetry.memory_total_bytes > 0);
+    assert!(telemetry.memory_used_bytes > 0);
+    assert!(telemetry.memory_used_bytes <= telemetry.memory_total_bytes);
+    assert!(telemetry.uptime_secs > 0);
 
     // Format heartbeat payload for controller submission
-    let payload_json = collector.format_heartbeat_payload(&telemetry).expect("Serialization failed");
+    let payload_json = collector
+        .format_heartbeat_payload(&telemetry)
+        .expect("Serialization failed");
     assert!(payload_json.contains("device_id"));
     assert!(payload_json.contains("hostname"));
     assert!(payload_json.contains("memory_total_bytes"));
 
+    // Assert no enrollment token substring leaks in device_id or payload
+    assert!(!telemetry.device_id.contains("test-enr"));
+    assert!(!payload_json.contains("test-enrollment-token-xyz"));
+
     // Verify deserialization matches
-    let parsed: AgentTelemetry = serde_json::from_str(&payload_json).expect("Deserialization failed");
+    let parsed: AgentTelemetry =
+        serde_json::from_str(&payload_json).expect("Deserialization failed");
     assert_eq!(parsed.device_id, telemetry.device_id);
     assert_eq!(parsed.hostname, telemetry.hostname);
 }
@@ -53,4 +63,3 @@ async fn test_agent_send_heartbeat() {
     let res = collector.send_heartbeat(&client).await;
     assert!(res.is_ok(), "Heartbeat failed: {:?}", res);
 }
-
