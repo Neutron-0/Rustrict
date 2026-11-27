@@ -23,8 +23,11 @@ fn print_cli_usage() {
     println!("      --strict                Start with strict scope mode enabled (enforce explicit CIDRs)");
     println!("      --permissive            Start with permissive scope mode (allow all RFC 1918 private LANs)");
     println!("      --blockmode <MODE>      Set block enforcement mode: 'blackhole' (L2 drop, zero host load) or 'mitm' (WinDivert kernel drop)");
-    println!("      --server [PORT]         Start REST & WebSocket API bridge (default: 3000) for Web Dashboard");
-    println!("      --server-only [PORT]    Run REST & WebSocket API bridge in standalone foreground daemon mode");
+    println!("      --server [PORT]         Start REST & WebSocket API bridge (default: 3001) for Web Dashboard");
+    println!("      --server-only [PORT]    Run REST & WebSocket API bridge in standalone foreground daemon mode (default: 3001)");
+    println!(
+        "      --tunnel-relay [PORT]   Run authenticated UDP tunnel relay server (default: 51820)"
+    );
     println!("\n{}", "SUBCOMMANDS (READ-ONLY):".bold());
     println!("  nic                         Run 2-second real-time health sampling on the active adapter");
     println!(
@@ -44,6 +47,12 @@ fn print_cli_usage() {
         "  limit <IP> <RATE>           Enforce bandwidth caps (e.g. limit 192.168.1.50 1mbps - requires MITM mode)"
     );
     println!("  mode / blockmode [mitm|blackhole] Toggle block enforcement: 'mitm' (drop in kernel + rate limiting) or 'blackhole' (L2 drop)");
+    println!("  resilience [on|off|status]  Layer 2 static ARP pinning and gateway anti-poisoning protection");
+    println!("  flows                       Inspect live 5-tuple stateful connection flows and packet counters");
+    println!("  alerts [test]               Real-time blue-team intrusion detection sensor log");
+    println!(
+        "  attack-graph                Calculates multi-hop attack paths and Crown Jewel exposure"
+    );
     println!("  scope [on|off|add|list]     Manage target admission boundaries ('scope off' permits all LANs)");
     println!(
         "  scope add all               Quickly authorize all RFC 1918 private subnets into scope"
@@ -58,6 +67,9 @@ fn print_cli_usage() {
 
 fn main() {
     platform::enable_ansi_support();
+
+    // Reconcile un-reverted IPv4 forwarding mutations from previous crashed sessions
+    let _ = platform::reconcile_startup_forwarding();
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -156,26 +168,26 @@ fn main() {
             server_port = Some(
                 args.get(i + 1)
                     .and_then(|p| p.parse::<u16>().ok())
-                    .unwrap_or(3000),
+                    .unwrap_or(3001),
             );
             break;
         } else if let Some(val) = arg.strip_prefix("--server-only=") {
             is_server_only = true;
-            server_port = Some(val.parse::<u16>().unwrap_or(3000));
+            server_port = Some(val.parse::<u16>().unwrap_or(3001));
             break;
         } else if arg == "--server" || arg == "-s" {
             server_port = Some(
                 args.get(i + 1)
                     .and_then(|p| p.parse::<u16>().ok())
-                    .unwrap_or(3000),
+                    .unwrap_or(3001),
             );
         } else if let Some(val) = arg.strip_prefix("--server=") {
-            server_port = Some(val.parse::<u16>().unwrap_or(3000));
+            server_port = Some(val.parse::<u16>().unwrap_or(3001));
         }
     }
 
     if is_server_only {
-        let port = server_port.unwrap_or(3000);
+        let port = server_port.unwrap_or(3001);
         print_banner("");
         println!(
             "{} Starting standalone API & WebSocket server on port {}...",
@@ -188,10 +200,17 @@ fn main() {
             .expect("Failed to initialize async runtime");
         let event_bus = rustrict::server::EventBus::new(100);
         let hosts_state = std::sync::Arc::new(parking_lot::RwLock::new(Vec::new()));
+        let standalone_registry = std::sync::Arc::new(
+            rustrict::gateway::admin::RouterRegistry::new(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+        );
+        let standalone_engine = std::sync::Arc::new(
+            rustrict::gateway::admin::PolicyExecutionEngine::new(standalone_registry),
+        );
         let app_state = std::sync::Arc::new(rustrict::server::AppState {
             event_bus,
             hosts: hosts_state,
             auth_token: None,
+            router_engine: Some(standalone_engine),
         });
         rt.block_on(async {
             if let Err(e) = rustrict::server::run_server(port, app_state).await {
@@ -388,6 +407,12 @@ fn main() {
             "{} Strict mode explicitly enabled by CLI flag.",
             "[SCOPE]".bright_yellow().bold()
         );
+    } else if args.iter().any(|a| a == "--permissive") {
+        app.set_strict_mode(false);
+        println!(
+            "{} Permissive scope mode explicitly enabled by CLI flag.",
+            "[SCOPE]".bright_green().bold()
+        );
     } else {
         app.set_strict_mode(false);
     }
@@ -411,38 +436,71 @@ fn main() {
             .expect("Failed to initialize async runtime");
         let event_bus = rustrict::server::EventBus::new(100);
         let hosts_state = std::sync::Arc::new(parking_lot::RwLock::new(Vec::new()));
+        let standalone_registry = std::sync::Arc::new(
+            rustrict::gateway::admin::RouterRegistry::new(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+        );
+        let standalone_engine = std::sync::Arc::new(
+            rustrict::gateway::admin::PolicyExecutionEngine::new(standalone_registry),
+        );
+
+        let token = std::env::var("RUSTRICT_API_TOKEN").unwrap_or_else(|_| {
+            let seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!("{:032x}", seed)
+        });
+        println!(
+            "{} API Bearer Auth Token: {}",
+            "[SERVER AUTH]".bright_cyan().bold(),
+            token.bright_yellow().bold()
+        );
+
         let app_state = std::sync::Arc::new(rustrict::server::AppState {
-            event_bus,
-            hosts: hosts_state,
-            auth_token: None,
+            event_bus: event_bus.clone(),
+            hosts: hosts_state.clone(),
+            auth_token: Some(token),
+            router_engine: Some(standalone_engine),
         });
         let _guard = rt.enter();
         rustrict::server::spawn_server_background(port, app_state);
+        app.attach_server_bridge(hosts_state, event_bus);
         Some(rt)
     } else {
         None
     };
 
-    // 3. Start interactive REPL
-    app.run_interactive();
+    // Install panic hook to ensure network forwarding cleanup if an unhandled panic unwinds
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = platform::cleanup_forwarding();
+        default_hook(info);
+    }));
 
-    // 4. Cleanup on normal exit
-    if !is_router_lab && !is_offline {
-        let report = platform::cleanup_forwarding();
-        if !report.is_success() {
-            for (iface_name, err) in &report.failed_interfaces {
-                eprintln!(
-                    "{} Failed to restore forwarding on interface '{}': {}",
-                    "[ERR]".bright_red().bold(),
-                    iface_name,
-                    err
-                );
+    struct InteractiveExitGuard {
+        active: bool,
+    }
+    impl Drop for InteractiveExitGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let report = platform::cleanup_forwarding();
+                if !report.is_success() {
+                    for (iface_name, err) in &report.failed_interfaces {
+                        eprintln!(
+                            "{} Failed to restore forwarding on interface '{}': {}",
+                            "[ERR]".bright_red().bold(),
+                            iface_name,
+                            err
+                        );
+                    }
+                }
             }
-            eprintln!(
-                "{} Operator intervention required: Run 'Get-NetIPInterface -InterfaceAlias <name>' to verify/restore interface state.",
-                "[WARN]".yellow().bold()
-            );
-            std::process::exit(1);
         }
     }
+    let _exit_guard = InteractiveExitGuard {
+        active: !is_router_lab && !is_offline,
+    };
+
+    // 3. Start interactive REPL
+    app.run_interactive();
 }

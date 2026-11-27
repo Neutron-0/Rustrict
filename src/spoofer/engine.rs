@@ -16,9 +16,7 @@ pub fn reset_target_add_count() {
     SPOOFER_TARGET_ADD_COUNT.store(0, Ordering::SeqCst);
 }
 
-use crate::spoofer::raw_l2::{
-    craft_arp_reply, craft_directed_arp_request, RawL2Sender,
-};
+use crate::spoofer::raw_l2::{craft_arp_reply, craft_directed_arp_request, RawL2Sender};
 use crate::types::{Host, HostStatus, MacAddress};
 
 /// Locally administered unicast blackhole MAC address.
@@ -43,6 +41,7 @@ pub struct ArpSpoofer {
     targets: Arc<RwLock<HashMap<Ipv4Addr, Host>>>,
     running: Arc<AtomicBool>,
     mode: Arc<RwLock<SpooferMode>>,
+    owner_token: Arc<()>,
 }
 
 impl ArpSpoofer {
@@ -59,6 +58,7 @@ impl ArpSpoofer {
             targets: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(RwLock::new(SpooferMode::Mitm)),
+            owner_token: Arc::new(()),
         }
     }
 
@@ -76,6 +76,7 @@ impl ArpSpoofer {
             targets: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(RwLock::new(SpooferMode::Mitm)),
+            owner_token: Arc::new(()),
         }
     }
 
@@ -101,6 +102,7 @@ impl ArpSpoofer {
             targets: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(RwLock::new(SpooferMode::Mitm)),
+            owner_token: Arc::new(()),
         }
     }
 
@@ -278,12 +280,24 @@ impl ArpSpoofer {
                 let (target_cycle, per_host_delay, is_small_network) = if num_hosts <= 10 {
                     (Duration::from_millis(180), Duration::ZERO, true)
                 } else if num_hosts <= 50 {
-                    (Duration::from_millis(250), Duration::from_micros(1000), false)
+                    (
+                        Duration::from_millis(250),
+                        Duration::from_micros(1000),
+                        false,
+                    )
                 } else if num_hosts <= 100 {
-                    (Duration::from_millis(350), Duration::from_micros(1000), false)
+                    (
+                        Duration::from_millis(350),
+                        Duration::from_micros(1000),
+                        false,
+                    )
                 } else {
                     let micros = (400_000 / num_hosts).clamp(400, 2000) as u64;
-                    (Duration::from_millis(500), Duration::from_micros(micros), false)
+                    (
+                        Duration::from_millis(500),
+                        Duration::from_micros(micros),
+                        false,
+                    )
                 };
 
                 let sweep_start = std::time::Instant::now();
@@ -395,7 +409,7 @@ impl ArpSpoofer {
 impl Drop for ArpSpoofer {
     fn drop(&mut self) {
         // Only run destructive teardown when the last clone drops
-        if Arc::strong_count(&self.running) <= 1 {
+        if Arc::strong_count(&self.owner_token) <= 1 {
             self.stop();
         }
     }

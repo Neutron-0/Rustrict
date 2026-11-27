@@ -107,6 +107,18 @@ pub struct PersistentRestorationReport {
 /// - ZERO targets are added to the spoofer or limiter.
 /// - The persistent state on disk is NOT modified or rewritten.
 /// - Hosts are restored in-memory with `HostStatus::PersistedInactive(dir)`.
+pub trait TargetIdentityVerifier {
+    fn verify_mac_identity(&self, ip: &Ipv4Addr, saved_mac: &MacAddress) -> Result<(), String>;
+}
+
+pub struct AllowAllIdentityVerifier;
+
+impl TargetIdentityVerifier for AllowAllIdentityVerifier {
+    fn verify_mac_identity(&self, _ip: &Ipv4Addr, _saved_mac: &MacAddress) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 pub fn restore_persistent_blocks_with<F, E, A>(
     blocked_records: &[PersistentBlockedHost],
     get_direction: F,
@@ -119,6 +131,32 @@ where
     F: Fn(&Ipv4Addr) -> Direction,
     E: ScopedForwardingEnabler,
     A: PersistentBlockActivator,
+{
+    restore_persistent_blocks_with_verifier(
+        blocked_records,
+        get_direction,
+        params,
+        scope,
+        forwarding_enabler,
+        activator,
+        &AllowAllIdentityVerifier,
+    )
+}
+
+pub fn restore_persistent_blocks_with_verifier<F, E, A, V>(
+    blocked_records: &[PersistentBlockedHost],
+    get_direction: F,
+    params: &RestorationNetworkParams,
+    scope: &ScopeManager,
+    forwarding_enabler: &E,
+    activator: &mut A,
+    verifier: &V,
+) -> PersistentRestorationReport
+where
+    F: Fn(&Ipv4Addr) -> Direction,
+    E: ScopedForwardingEnabler,
+    A: PersistentBlockActivator,
+    V: TargetIdentityVerifier,
 {
     let mut report = PersistentRestorationReport::default();
     if blocked_records.is_empty() {
@@ -134,10 +172,14 @@ where
 
     let mut valid_candidates = Vec::new();
 
-    // 1. Validate each record individually
+    // 1. Validate each record individually and verify current MAC identity
     for (idx, b) in blocked_records.iter().enumerate() {
         match validate_restored_target(&b.ip, &b.mac, params, scope) {
             Ok(mac) => {
+                if let Err(identity_err) = verifier.verify_mac_identity(&b.ip, &mac) {
+                    report.skipped_targets.push((b.ip, identity_err));
+                    continue;
+                }
                 let dir = get_direction(&b.ip);
                 valid_candidates.push(ValidCandidate {
                     idx,
@@ -572,8 +614,8 @@ mod tests {
             "Saved".into(),
         );
 
-        state.add_blocked(&host1, Direction::Both);
-        state.add_blocked(&host2, Direction::Outgoing);
+        let _ = state.add_blocked(&host1, Direction::Both);
+        let _ = state.add_blocked(&host2, Direction::Outgoing);
         let original_records = state.blocked_hosts.clone();
 
         let (params, scope) = test_fixture_network();

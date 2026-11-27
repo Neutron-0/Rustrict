@@ -257,6 +257,92 @@ impl CommandRunner for SystemCommandRunner {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForwardingJournalRecord {
+    pub interface_name: String,
+    pub original_enabled: bool,
+    pub mutated_at_unix: u64,
+}
+
+pub fn forwarding_journal_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(program_data) = std::env::var("ProgramData") {
+            let mut p = std::path::PathBuf::from(program_data);
+            p.push("Rustrict");
+            p.push("forwarding_journal.json");
+            return p;
+        }
+    }
+    std::path::PathBuf::from("forwarding_journal.json")
+}
+
+pub fn write_forwarding_journal(records: &[ForwardingJournalRecord]) -> Result<(), String> {
+    let path = forwarding_journal_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let data = serde_json::to_string_pretty(records).map_err(|e| e.to_string())?;
+    let temp_path = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temp_path).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    file.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    std::fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn read_forwarding_journal() -> Vec<ForwardingJournalRecord> {
+    let path = forwarding_journal_path();
+    if !path.exists() {
+        return Vec::new();
+    }
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(records) = serde_json::from_slice::<Vec<ForwardingJournalRecord>>(&bytes) {
+            return records;
+        }
+    }
+    Vec::new()
+}
+
+pub fn clear_forwarding_journal() {
+    let path = forwarding_journal_path();
+    let _ = std::fs::remove_file(path);
+}
+
+pub fn reconcile_startup_forwarding_journal<R: CommandRunner>(
+    runner: &R,
+) -> Result<Vec<String>, String> {
+    let journal = read_forwarding_journal();
+    if journal.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut restored = Vec::new();
+    for rec in journal {
+        if !rec.original_enabled {
+            eprintln!(
+                "[WARN] Reconciling un-reverted IPv4 forwarding on '{}' from previous crashed session (restoring Disabled)...",
+                rec.interface_name
+            );
+            let safe_name = rec.interface_name.replace('\'', "''");
+            let cmd = format!(
+                "Set-NetIPInterface -InterfaceAlias '{}' -AddressFamily IPv4 -Forwarding Disabled",
+                safe_name
+            );
+            if runner.run_powershell(&cmd).is_ok() {
+                restored.push(rec.interface_name);
+            }
+        }
+    }
+    clear_forwarding_journal();
+    Ok(restored)
+}
+
+pub fn reconcile_startup_forwarding() -> Result<Vec<String>, String> {
+    let runner = SystemCommandRunner;
+    reconcile_startup_forwarding_journal(&runner)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterfaceForwardingRecord {
     pub interface_name: String,
@@ -377,6 +463,18 @@ impl ForwardingManager {
             // can restore the original baseline.
             entry.currently_mutated = true;
 
+            // Durable journal entry written before OS mutation (reconciled on next boot if process killed)
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let journal_record = ForwardingJournalRecord {
+                interface_name: iface_name.to_string(),
+                original_enabled: entry.original_enabled,
+                mutated_at_unix: now_unix,
+            };
+            let _ = write_forwarding_journal(&[journal_record]);
+
             // Invariant 2: Set forwarding to Enabled.
             if let Err(e) = self.set_interface_forwarding_with(runner, iface_name, true) {
                 return Err(format!(
@@ -480,6 +578,21 @@ impl ForwardingManager {
                     .untouched_interfaces
                     .push(entry.interface_name.clone());
             }
+        }
+
+        if report.is_success() {
+            clear_forwarding_journal();
+        } else {
+            let remaining: Vec<ForwardingJournalRecord> = tracked
+                .iter()
+                .filter(|e| e.currently_mutated)
+                .map(|e| ForwardingJournalRecord {
+                    interface_name: e.interface_name.clone(),
+                    original_enabled: e.original_enabled,
+                    mutated_at_unix: 0,
+                })
+                .collect();
+            let _ = write_forwarding_journal(&remaining);
         }
 
         report
@@ -711,24 +824,88 @@ pub fn get_arp_cache() -> Vec<(Ipv4Addr, MacAddress)> {
     entries
 }
 
-/// Resolves standard durable state file path in %ProgramData%\Rustrict or %APPDATA%\Rustrict
+/// Enforces safe DACL permissions on sensitive state directories/files.
+pub fn ensure_secure_dacl(path: &std::path::Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let path_str = path.to_string_lossy();
+        let perm = if path.is_dir() { ":(OI)(CI)F" } else { ":F" };
+        let user = std::env::var("USERNAME").unwrap_or_default();
+        let mut args = vec![
+            "/inheritance:r".to_string(),
+            "/grant:r".to_string(),
+            format!("*S-1-5-32-544{}", perm),
+            format!("*S-1-5-18{}", perm),
+        ];
+        if !user.is_empty() {
+            args.push(format!("{}{}", user, perm));
+        }
+        let _ = std::process::Command::new("icacls.exe")
+            .arg(path_str.as_ref())
+            .args(&args)
+            .output();
+    }
+    Ok(())
+}
+
+/// Resolves standard durable state file path in %ProgramData%\Rustrict or %APPDATA%\Rustrict.
+/// Strictly enforces trusted system paths with zero CWD fallback.
 pub fn get_state_file_path() -> std::path::PathBuf {
     if let Ok(progdata) = std::env::var("ProgramData") {
         let dir = std::path::PathBuf::from(progdata).join("Rustrict");
         let _ = std::fs::create_dir_all(&dir);
+        let _ = ensure_secure_dacl(&dir);
         return dir.join("rustrict_state.json");
     }
     if let Ok(appdata) = std::env::var("APPDATA") {
         let dir = std::path::PathBuf::from(appdata).join("Rustrict");
         let _ = std::fs::create_dir_all(&dir);
+        let _ = ensure_secure_dacl(&dir);
         return dir.join("rustrict_state.json");
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("rustrict_state.json");
+    if let Ok(userprofile) = std::env::var("USERPROFILE") {
+        let dir = std::path::PathBuf::from(userprofile).join(".rustrict");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = ensure_secure_dacl(&dir);
+        return dir.join("rustrict_state.json");
+    }
+    std::env::temp_dir().join("rustrict_state.json")
+}
+
+/// Power/adapter/DHCP change watcher monitor
+pub struct AdapterConnectivityMonitor {
+    iface_name: String,
+    last_known_ip: Ipv4Addr,
+}
+
+impl AdapterConnectivityMonitor {
+    pub fn new(iface_name: String, initial_ip: Ipv4Addr) -> Self {
+        Self {
+            iface_name,
+            last_known_ip: initial_ip,
         }
     }
-    std::path::PathBuf::from("rustrict_state.json")
+
+    /// Checks if the interface is still connected and operational.
+    /// Returns:
+    /// - Ok(true) if connected and IP matches
+    /// - Ok(false) if connected but IP changed (DHCP lease renewed or reassigned)
+    /// - Err(String) if disconnected or unavailable
+    pub fn check_status(&mut self) -> Result<bool, String> {
+        match get_interface_by_name_or_index(&self.iface_name) {
+            Ok(iface) => {
+                if iface.ip == Ipv4Addr::UNSPECIFIED || iface.ip.is_loopback() {
+                    return Err("Interface has no valid IPv4 address (disconnected)".into());
+                }
+                if iface.ip != self.last_known_ip {
+                    self.last_known_ip = iface.ip;
+                    return Ok(false);
+                }
+                Ok(true)
+            }
+            Err(e) => Err(format!("Interface check failed: {}", e)),
+        }
+    }
 }
 
 /// Discovers the active default IPv4 interface using Windows routing and netsh
