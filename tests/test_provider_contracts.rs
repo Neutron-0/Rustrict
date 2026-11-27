@@ -313,7 +313,7 @@ fn test_cross_provider_contract_evidence_export_zero_mutations() {
 
         let engine = PolicyExecutionEngine::new(registry);
 
-        let bundle = engine.build_evidence_bundle();
+        let bundle = engine.build_evidence_bundle().expect("build bundle");
         assert_eq!(bundle.schema_version, "rustrict-evidence-v1.0");
         assert_eq!(bundle.provider_id, name);
 

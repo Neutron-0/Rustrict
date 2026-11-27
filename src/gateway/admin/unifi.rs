@@ -592,6 +592,7 @@ impl UnifiAdminProvider {
 
     /// Authenticates with the UniFi controller by calling the login endpoint.
     pub fn login(&self) -> Result<(), AdminError> {
+        crate::gateway::admin::curl_util::validate_endpoint_security(&self.endpoint, true)?;
         let creds_guard = self.credentials.read();
         let creds = creds_guard.as_ref().ok_or_else(|| {
             AdminError::AuthenticationFailed(

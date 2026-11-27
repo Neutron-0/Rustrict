@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use serde::{Deserialize, Serialize};
 
 use crate::gateway::admin::plan::AdminError;
 use crate::gateway::admin::provider::RouterAdminProvider;

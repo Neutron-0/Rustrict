@@ -76,45 +76,65 @@ pub trait RouterAdminProvider: Send + Sync {
     }
 
     /// Queries all current DHCP leases (both dynamic and static reservations)
-    fn list_dhcp_leases(&self) -> Result<Vec<crate::gateway::admin::dhcp_dns::DhcpLease>, AdminError> {
+    fn list_dhcp_leases(
+        &self,
+    ) -> Result<Vec<crate::gateway::admin::dhcp_dns::DhcpLease>, AdminError> {
         Ok(Vec::new())
     }
 
     /// Binds an IP and MAC address into a static DHCP reservation
-    fn add_static_lease(&self, lease: crate::gateway::admin::dhcp_dns::DhcpLease) -> Result<(), AdminError> {
+    fn add_static_lease(
+        &self,
+        lease: crate::gateway::admin::dhcp_dns::DhcpLease,
+    ) -> Result<(), AdminError> {
         let _ = lease;
         Ok(())
     }
 
     /// Queries local DNS forwarding rules and host overrides
-    fn list_dns_rules(&self) -> Result<Vec<crate::gateway::admin::dhcp_dns::DnsForwardRule>, AdminError> {
+    fn list_dns_rules(
+        &self,
+    ) -> Result<Vec<crate::gateway::admin::dhcp_dns::DnsForwardRule>, AdminError> {
         Ok(Vec::new())
     }
 
     /// Configures a DNS forwarding rule / domain override
-    fn add_dns_rule(&self, rule: crate::gateway::admin::dhcp_dns::DnsForwardRule) -> Result<(), AdminError> {
+    fn add_dns_rule(
+        &self,
+        rule: crate::gateway::admin::dhcp_dns::DnsForwardRule,
+    ) -> Result<(), AdminError> {
         let _ = rule;
         Ok(())
     }
 
     /// Queries all current NAT port forward rules
-    fn list_port_forwards(&self) -> Result<Vec<crate::gateway::admin::nat_routes::PortForwardRule>, AdminError> {
+    fn list_port_forwards(
+        &self,
+    ) -> Result<Vec<crate::gateway::admin::nat_routes::PortForwardRule>, AdminError> {
         Ok(Vec::new())
     }
 
     /// Adds or updates a NAT port forwarding rule
-    fn add_port_forward(&self, rule: crate::gateway::admin::nat_routes::PortForwardRule) -> Result<(), AdminError> {
+    fn add_port_forward(
+        &self,
+        rule: crate::gateway::admin::nat_routes::PortForwardRule,
+    ) -> Result<(), AdminError> {
         let _ = rule;
         Ok(())
     }
 
     /// Queries active static routes on the router
-    fn list_static_routes(&self) -> Result<Vec<crate::gateway::admin::nat_routes::StaticRoute>, AdminError> {
+    fn list_static_routes(
+        &self,
+    ) -> Result<Vec<crate::gateway::admin::nat_routes::StaticRoute>, AdminError> {
         Ok(Vec::new())
     }
 
     /// Adds a static routing entry to the router's routing table
-    fn add_static_route(&self, route: crate::gateway::admin::nat_routes::StaticRoute) -> Result<(), AdminError> {
+    fn add_static_route(
+        &self,
+        route: crate::gateway::admin::nat_routes::StaticRoute,
+    ) -> Result<(), AdminError> {
         let _ = route;
         Ok(())
     }

@@ -167,13 +167,22 @@ impl MikroTikTransport for HttpsMikroTikTransport {
                         .push_str(&format!("header = \"Authorization: Basic {}\"\n", auth_b64));
                 }
 
-                if let Some(ref b) = body {
+                let _payload_guard = if let Some(ref b) = body {
                     stdin_config.push_str("header = \"Content-Type: application/json\"\n");
                     let json_body = serde_json::to_string(b).unwrap_or_else(|_| "{}".to_string());
-                    // Format body for curl config
-                    stdin_config
-                        .push_str(&format!("data = \"{}\"\n", json_body.replace('"', "\\\"")));
-                }
+                    let guard = crate::gateway::admin::curl_util::AutoCleanFile::create(
+                        "mikrotik_payload",
+                        ".json",
+                        json_body.as_bytes(),
+                    )?;
+                    let path_str = guard.path().to_string_lossy();
+                    let escaped_path =
+                        crate::gateway::admin::curl_util::escape_curl_config_value(&path_str)?;
+                    stdin_config.push_str(&format!("data = \"@{}\"\n", escaped_path));
+                    Some(guard)
+                } else {
+                    None
+                };
 
                 cmd.stdin(std::process::Stdio::piped());
                 cmd.stdout(std::process::Stdio::piped());
@@ -586,6 +595,7 @@ impl MikroTikAdminProvider {
 
     /// Authenticates with the MikroTik router by probing `/rest/system/resource`.
     pub fn login(&self) -> Result<(), AdminError> {
+        crate::gateway::admin::curl_util::validate_endpoint_security(&self.endpoint, true)?;
         let creds_guard = self.credentials.read();
         if creds_guard.is_none() {
             return Err(AdminError::AuthenticationFailed(

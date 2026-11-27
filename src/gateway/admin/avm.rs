@@ -858,6 +858,7 @@ impl AvmAdminProvider {
 
     /// Authenticates with the AVM FRITZ!Box by testing identity retrieval via `DeviceInfo:1#GetInfo`.
     pub fn login(&self) -> Result<(), AdminError> {
+        crate::gateway::admin::curl_util::validate_endpoint_security(&self.base_endpoint, true)?;
         let creds_guard = self.credentials.read();
         if creds_guard.is_none() {
             return Err(AdminError::AuthenticationFailed(

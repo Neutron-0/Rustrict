@@ -193,6 +193,7 @@ fn sanitize_key_values_in_place(out: &mut String) {
         b"api_key",
         b"apikey",
         b"api-key",
+        b"private_key",
     ];
 
     let mut search_from = 0;
@@ -710,6 +711,14 @@ impl PolicyExecutionEngine {
 
         // 2. Lockout protection for router gateway IP and controller host IP
         self.registry.validate_scope_safety(&req.scope)?;
+
+        let plan = active_provider.plan_operation(req)?;
+        if req.scope == PolicyScope::NetworkWide && !plan.management_plane_safe {
+            return Err(AdminError::LockoutPrevented(format!(
+                "Network-wide policy rejected for provider '{}': management plane safety could not be proven (lockout risk). Use per-device scope (SpecificTargets) instead.",
+                desc.name
+            )));
+        }
 
         // 3. Pre-validate declared provider capabilities BEFORE mutation
         let caps = active_provider.inspect_capabilities();
@@ -1597,8 +1606,8 @@ impl PolicyExecutionEngine {
         }
     }
 
-    /// Constructs a complete, sanitized read-only diagnostic evidence bundle
-    pub fn build_evidence_bundle(&self) -> RouterEvidenceBundle {
+    /// Constructs a complete, sanitized read-only diagnostic evidence bundle (fail-closed)
+    pub fn build_evidence_bundle(&self) -> Result<RouterEvidenceBundle, AdminError> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -1645,10 +1654,17 @@ impl PolicyExecutionEngine {
             sanitized_errors,
         };
 
-        // Redact any credentials from all sections of the bundle
-        let json_str = serde_json::to_string_pretty(&raw_bundle).unwrap_or_default();
+        // Redact any credentials from all sections of the bundle (strictly fail-closed)
+        let json_str = serde_json::to_string_pretty(&raw_bundle).map_err(|e| {
+            AdminError::CommunicationError(format!("Failed to serialize evidence bundle: {}", e))
+        })?;
         let sanitized_json = sanitize_text(&json_str);
-        serde_json::from_str(&sanitized_json).unwrap_or(raw_bundle)
+        serde_json::from_str(&sanitized_json).map_err(|e| {
+            AdminError::SecurityViolation(format!(
+                "Sanitized evidence bundle could not be safely deserialized (fail-closed): {}",
+                e
+            ))
+        })
     }
 
     /// Exports the sanitized evidence bundle to a JSON file on disk atomically
@@ -1664,7 +1680,7 @@ impl PolicyExecutionEngine {
             )));
         }
 
-        let bundle = self.build_evidence_bundle();
+        let bundle = self.build_evidence_bundle()?;
         let json_str = serde_json::to_string_pretty(&bundle).map_err(|e| {
             AdminError::CommunicationError(format!("Failed to serialize evidence bundle: {}", e))
         })?;

@@ -16,7 +16,9 @@ fn test_router_admin_exemption_lifecycle() {
     assert!(!manager.is_exempt(operator_mac));
 
     // Enforce exemption
-    let rule_id = manager.enforce_exemption(operator_mac, operator_ip).unwrap();
+    let rule_id = manager
+        .enforce_exemption(operator_mac, operator_ip)
+        .unwrap();
     assert!(!rule_id.is_empty());
 
     // Verified exempt
