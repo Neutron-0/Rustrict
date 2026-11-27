@@ -146,10 +146,7 @@ fn test_non_destructive_upsert() {
 
     // Non-destructive upsert
     for new_h in new_scan {
-        if let Some(existing) = current_hosts
-            .iter_mut()
-            .find(|h| h.ip == new_h.ip)
-        {
+        if let Some(existing) = current_hosts.iter_mut().find(|h| h.ip == new_h.ip) {
             existing.mac = new_h.mac;
             if new_h.name_source != NameSource::Unresolved {
                 existing.name = new_h.name;
@@ -190,7 +187,10 @@ fn test_reconcile_preserves_distinct_ips_sharing_same_mac_proxy_arp() {
 
     // Reconcile into current_hosts
     for new_h in scanned_hosts {
-        if let Some(existing) = current_hosts.iter_mut().find(|h: &&mut Host| h.ip == new_h.ip) {
+        if let Some(existing) = current_hosts
+            .iter_mut()
+            .find(|h: &&mut Host| h.ip == new_h.ip)
+        {
             existing.mac = new_h.mac;
             existing.name = new_h.name.clone();
         } else {
@@ -234,17 +234,13 @@ fn test_fresh_rescan_prunes_unmanaged_but_preserves_blocked() {
         current_hosts.retain(|h| {
             h.persistent_block
                 || h.status != rustrict::types::HostStatus::Free
-                || new_scan
-                    .iter()
-                    .any(|nh| nh.ip == h.ip)
+                || new_scan.iter().any(|nh| nh.ip == h.ip)
         });
     }
 
     // Update reachability flags
     for h in &mut current_hosts {
-        let is_alive = new_scan
-            .iter()
-            .any(|nh| nh.ip == h.ip);
+        let is_alive = new_scan.iter().any(|nh| nh.ip == h.ip);
         h.online = is_alive;
     }
 
@@ -288,7 +284,7 @@ fn test_persistent_state_roundtrip() {
     );
 
     // Test Outgoing
-    state.add_blocked(&host, rustrict::types::Direction::Outgoing);
+    let _ = state.add_blocked(&host, rustrict::types::Direction::Outgoing);
     assert!(state.is_blocked(&test_ip));
     assert_eq!(
         state.get_direction(&test_ip),
@@ -296,7 +292,7 @@ fn test_persistent_state_roundtrip() {
     );
 
     // Test Both (Previously broken due to bug in get_direction)
-    state.add_blocked(&host, rustrict::types::Direction::Both);
+    let _ = state.add_blocked(&host, rustrict::types::Direction::Both);
     assert!(state.is_blocked(&test_ip));
     assert_eq!(
         state.get_direction(&test_ip),
@@ -304,13 +300,13 @@ fn test_persistent_state_roundtrip() {
     );
 
     // Test Incoming
-    state.add_blocked(&host, rustrict::types::Direction::Incoming);
+    let _ = state.add_blocked(&host, rustrict::types::Direction::Incoming);
     assert!(state.is_blocked(&test_ip));
     assert_eq!(
         state.get_direction(&test_ip),
         rustrict::types::Direction::Incoming
     );
 
-    state.remove_blocked(&test_ip);
+    let _ = state.remove_blocked(&test_ip);
     assert!(!state.is_blocked(&test_ip));
 }

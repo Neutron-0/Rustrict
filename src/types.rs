@@ -74,6 +74,25 @@ pub enum Direction {
     Both,
 }
 
+impl fmt::Display for Direction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.pretty())
+    }
+}
+
+impl From<&str> for Direction {
+    fn from(s: &str) -> Self {
+        let lower = s.to_ascii_lowercase();
+        if lower == "outgoing" || lower == "upload" {
+            Direction::Outgoing
+        } else if lower == "incoming" || lower == "download" {
+            Direction::Incoming
+        } else {
+            Direction::Both
+        }
+    }
+}
+
 impl Direction {
     pub fn pretty(&self) -> &'static str {
         match self {

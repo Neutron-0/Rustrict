@@ -138,7 +138,7 @@ fn test_persistent_state_both_directions_serialization() {
     );
 
     // Save with Direction::Both
-    state.add_blocked(&host, Direction::Both);
+    let _ = state.add_blocked(&host, Direction::Both);
 
     // Serialize to JSON and deserialize back to verify exact roundtrip
     let json = serde_json::to_string(&state).unwrap();
@@ -172,4 +172,46 @@ fn test_check_environment_diagnostics() {
     // Verify diagnostics execute and populate fields without panicking
     assert!(!env.npcap_details.is_empty());
     assert!(!env.windivert_details.is_empty());
+}
+
+#[test]
+fn test_legacy_state_prose_direction_migration() {
+    let legacy_json = r#"{
+        "blocked_hosts": [
+            {
+                "ip": "192.168.1.100",
+                "mac": "aa:bb:cc:dd:ee:ff",
+                "name": "LegacyDevice1",
+                "direction": "upload / download"
+            },
+            {
+                "ip": "192.168.1.101",
+                "mac": "11:22:33:44:55:66",
+                "name": "LegacyDevice2",
+                "direction": "download"
+            },
+            {
+                "ip": "192.168.1.102",
+                "mac": "22:33:44:55:66:77",
+                "name": "LegacyDevice3",
+                "direction": "upload"
+            }
+        ],
+        "scope": null
+    }"#;
+
+    let parsed: PersistentState = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(parsed.blocked_hosts.len(), 3);
+    assert_eq!(
+        parsed.get_direction(&Ipv4Addr::new(192, 168, 1, 100)),
+        Direction::Both
+    );
+    assert_eq!(
+        parsed.get_direction(&Ipv4Addr::new(192, 168, 1, 101)),
+        Direction::Incoming
+    );
+    assert_eq!(
+        parsed.get_direction(&Ipv4Addr::new(192, 168, 1, 102)),
+        Direction::Outgoing
+    );
 }
