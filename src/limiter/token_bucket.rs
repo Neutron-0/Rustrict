@@ -20,9 +20,10 @@ impl TokenBucket {
     pub fn new(rate_bps: u64, burst_capacity_bits: Option<u64>) -> Self {
         let rate = rate_bps.max(1);
         let capacity = burst_capacity_bits.unwrap_or_else(|| {
-            // Adaptive burst allowance: 250ms of traffic, at least 4 full MTU frames (6000 bytes = 48,000 bits)
+            // Adaptive burst allowance: 250ms of traffic, bounded to avoid excessive burst at low rates
             let burst = (rate as f64 * 0.25) as u64;
-            burst.max(1500 * 8 * 4)
+            let floor = (1500 * 8).min(rate * 2);
+            burst.max(floor).max(1500 * 8)
         });
 
         Self {
@@ -63,8 +64,8 @@ impl TokenBucket {
             let wait_secs = deficit / (self.rate_bps as f64);
             // Allow micro-delay pacing up to 50ms for smooth TCP self-clocking without triggering retransmit timeouts
             if wait_secs <= 0.050 {
-                // Bound negative tokens so the bucket does not drown in prolonged deficit
-                self.tokens = (self.tokens - bits as f64).max(-(self.capacity_bits as f64));
+                // Clamp tokens to zero (non-negative floor); pacing delay amortizes the token deficit
+                self.tokens = 0.0;
                 TokenResult::Delay(std::time::Duration::from_secs_f64(wait_secs))
             } else {
                 TokenResult::Drop

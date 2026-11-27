@@ -18,6 +18,7 @@ pub fn reset_limiter_activation_count() {
 
 use crate::limiter::fault::FaultProfile;
 use crate::limiter::token_bucket::{SharedTokenBucket, TokenResult};
+use crate::monitor::{FlowDirection, FlowKey, FlowStats, FlowTracker};
 use crate::types::{BitRate, Direction};
 
 #[derive(Clone)]
@@ -43,6 +44,9 @@ pub struct TrafficLimiter {
     has_faults: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     active_handle: Arc<parking_lot::Mutex<Option<(WinDivertHandle, WinDivertCloseFn)>>>,
+    flow_tracker: Arc<RwLock<FlowTracker>>,
+    meter: Arc<crate::monitor::BandwidthMeter>,
+    owner_token: Arc<()>,
 }
 
 impl Default for TrafficLimiter {
@@ -59,7 +63,25 @@ impl TrafficLimiter {
             has_faults: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             active_handle: Arc::new(parking_lot::Mutex::new(None)),
+            flow_tracker: Arc::new(RwLock::new(FlowTracker::new(120))),
+            meter: Arc::new(crate::monitor::BandwidthMeter::new()),
+            owner_token: Arc::new(()),
         }
+    }
+
+    /// Accessor for the active bandwidth rate & volume meter.
+    pub fn meter(&self) -> &Arc<crate::monitor::BandwidthMeter> {
+        &self.meter
+    }
+
+    /// Observes a raw IPv4 packet slice and updates the 5-tuple stateful flow table.
+    pub fn observe_packet(&self, pkt: &[u8]) {
+        observe_ipv4_slice(pkt, &self.flow_tracker);
+    }
+
+    /// Returns a snapshot of currently tracked active 5-tuple flows.
+    pub fn snapshot_flows(&self) -> Vec<(FlowKey, FlowStats)> {
+        self.flow_tracker.read().active_flows()
     }
 
     pub fn limit(&self, ip: Ipv4Addr, direction: Direction, rate: BitRate) {
@@ -153,17 +175,71 @@ impl TrafficLimiter {
         let has_faults = Arc::clone(&self.has_faults);
         let running = Arc::clone(&self.running);
         let active_handle = Arc::clone(&self.active_handle);
+        let flow_tracker = Arc::clone(&self.flow_tracker);
+        let meter = Arc::clone(&self.meter);
 
         thread::spawn(move || {
-            run_windivert_loop(rules, fault_profiles, has_faults, running, active_handle);
+            run_windivert_loop(
+                rules,
+                fault_profiles,
+                has_faults,
+                running,
+                active_handle,
+                flow_tracker,
+                meter,
+            );
         });
     }
+}
+
+fn observe_ipv4_slice(pkt: &[u8], tracker: &RwLock<FlowTracker>) {
+    if pkt.len() < 20 || ((pkt[0] >> 4) & 0x0f) != 4 {
+        return;
+    }
+    let ihl = ((pkt[0] & 0x0f) * 4) as usize;
+    if ihl < 20 || pkt.len() < ihl {
+        return;
+    }
+    let proto = pkt[9];
+    let src_ip = Ipv4Addr::new(pkt[12], pkt[13], pkt[14], pkt[15]);
+    let dst_ip = Ipv4Addr::new(pkt[16], pkt[17], pkt[18], pkt[19]);
+    let (src_port, dst_port) = if (proto == 6 || proto == 17) && pkt.len() >= ihl + 4 {
+        (
+            u16::from_be_bytes([pkt[ihl], pkt[ihl + 1]]),
+            u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    let key = FlowKey {
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        proto,
+    };
+    static CACHED_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+    static PKT_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let count = PKT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_unix = if (count & 0xFF) == 0 || CACHED_EPOCH_SECS.load(Ordering::Relaxed) == 0 {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        CACHED_EPOCH_SECS.store(ts, Ordering::Relaxed);
+        ts
+    } else {
+        CACHED_EPOCH_SECS.load(Ordering::Relaxed)
+    };
+    tracker
+        .write()
+        .record_packet(&key, pkt.len() as u64, FlowDirection::Outbound, now_unix);
 }
 
 impl Drop for TrafficLimiter {
     fn drop(&mut self) {
         // Only run destructive teardown when the last clone drops
-        if Arc::strong_count(&self.running) <= 1 {
+        if Arc::strong_count(&self.owner_token) <= 1 {
             self.stop();
         }
     }
@@ -181,6 +257,8 @@ fn run_windivert_loop(
     has_faults: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     active_handle: Arc<parking_lot::Mutex<Option<(WinDivertHandle, WinDivertCloseFn)>>>,
+    flow_tracker: Arc<RwLock<FlowTracker>>,
+    meter: Arc<crate::monitor::BandwidthMeter>,
 ) {
     use std::ffi::CString;
 
@@ -325,12 +403,13 @@ fn run_windivert_loop(
         let h = handle_usize as *mut std::ffi::c_void;
         while delay_running.load(Ordering::Relaxed) {
             if let Ok(pkt) = delay_rx.recv_timeout(Duration::from_millis(20)) {
-                let now = Instant::now();
-                if pkt.send_at > now {
-                    let sleep_dur = (pkt.send_at - now).min(Duration::from_millis(50));
+                let mut now = Instant::now();
+                while pkt.send_at > now && delay_running.load(Ordering::Relaxed) {
+                    let sleep_dur = (pkt.send_at - now).min(Duration::from_millis(10));
                     thread::sleep(sleep_dur);
+                    now = Instant::now();
                 }
-                if delay_running.load(Ordering::Relaxed) {
+                if delay_running.load(Ordering::Relaxed) && now >= pkt.send_at {
                     let _ = unsafe {
                         send_fn(
                             h,
@@ -374,15 +453,37 @@ fn run_windivert_loop(
         }
 
         if read_len < 20 {
+            // Forward short packets unchanged so small frames (<20 bytes) are not lost
+            let _ = unsafe {
+                send_fn(
+                    handle,
+                    packet_buf.as_ptr(),
+                    read_len,
+                    std::ptr::null_mut(),
+                    addr_buf.as_ptr(),
+                )
+            };
             continue;
         }
 
         // Parse IPv4 header
         let version = (packet_buf[0] >> 4) & 0x0f;
         if version != 4 {
-            // Drop non-IPv4 (such as IPv6) forwarded packets to eliminate IPv6 leak/bypass
+            // Forward non-IPv4 (such as IPv6) unchanged so host IPv6 connectivity is preserved.
+            // (Target-specific IPv6 bandwidth shaping is currently not implemented).
+            let _ = unsafe {
+                send_fn(
+                    handle,
+                    packet_buf.as_ptr(),
+                    read_len,
+                    std::ptr::null_mut(),
+                    addr_buf.as_ptr(),
+                )
+            };
             continue;
         }
+
+        observe_ipv4_slice(&packet_buf[..read_len as usize], &flow_tracker);
 
         let src_ip = Ipv4Addr::new(
             packet_buf[12],
@@ -396,6 +497,7 @@ fn run_windivert_loop(
             packet_buf[18],
             packet_buf[19],
         );
+        meter.record_packet(src_ip, dst_ip, read_len as u64);
         // Layer 2 + Layer 1 framing overhead: 14 (Ethernet MAC header) + 4 (FCS) + 8 (preamble/SFD) + 12 (IFG) = 38 bytes
         let pkt_bits = ((read_len as u64) + 38) * 8;
         let ihl = ((packet_buf[0] & 0x0f) * 4) as usize;
@@ -411,7 +513,8 @@ fn run_windivert_loop(
             let has_fin = (flags & 0x01) != 0;
             let has_rst = (flags & 0x04) != 0;
             let total_ip_len = u16::from_be_bytes([packet_buf[2], packet_buf[3]]) as usize;
-            let is_pure_ack = has_ack && !has_syn && !has_fin && (total_ip_len <= (ihl + tcp_offset));
+            let is_pure_ack =
+                has_ack && !has_syn && !has_fin && (total_ip_len <= (ihl + tcp_offset));
             is_pure_ack || has_syn || has_rst
         } else {
             false

@@ -94,6 +94,11 @@ impl SubnetScanner {
         }
     }
 
+    /// Probes a specific IP address via ARP to verify current physical MAC identity
+    pub fn probe_ip(&self, ip: Ipv4Addr) -> Option<MacAddress> {
+        self.probe.send_arp(ip)
+    }
+
     /// Calculates the bounded IP address list for the configured subnet
     pub fn calculate_subnet_ip_range(&self) -> Vec<Ipv4Addr> {
         let ip_u32 = u32::from(self.local_ip);
