@@ -61,4 +61,71 @@ impl ArpGuard {
         )
         .to_vec()
     }
+
+    /// Executes `netsh interface ipv4 add neighbors` on Windows to pin the gateway MAC.
+    pub fn apply_windows_neighbor_lock(&self, iface_name: &str) -> Result<String, String> {
+        let mac_str = format!(
+            "{:02x}-{:02x}-{:02x}-{:02x}-{:02x}-{:02x}",
+            self.gateway_mac.0[0],
+            self.gateway_mac.0[1],
+            self.gateway_mac.0[2],
+            self.gateway_mac.0[3],
+            self.gateway_mac.0[4],
+            self.gateway_mac.0[5]
+        );
+        let ip_str = self.gateway_ip.to_string();
+        let out = std::process::Command::new("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "add",
+                "neighbors",
+                iface_name,
+                &ip_str,
+                &mac_str,
+                "store=active",
+            ])
+            .output()
+            .map_err(|e| format!("Failed to invoke netsh: {}", e))?;
+        if out.status.success() {
+            Ok(format!(
+                "Pinned {} -> {} on '{}'",
+                ip_str, mac_str, iface_name
+            ))
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            Err(format!(
+                "netsh failed (requires Administrator): {} {}",
+                stdout.trim(),
+                stderr.trim()
+            ))
+        }
+    }
+
+    /// Executes `netsh interface ipv4 delete neighbors` on Windows to release the static pin.
+    pub fn remove_windows_neighbor_lock(&self, iface_name: &str) -> Result<String, String> {
+        let ip_str = self.gateway_ip.to_string();
+        let out = std::process::Command::new("netsh")
+            .args([
+                "interface",
+                "ipv4",
+                "delete",
+                "neighbors",
+                iface_name,
+                &ip_str,
+            ])
+            .output()
+            .map_err(|e| format!("Failed to invoke netsh: {}", e))?;
+        if out.status.success() {
+            Ok(format!(
+                "Released static ARP pin for {} on '{}'",
+                ip_str, iface_name
+            ))
+        } else {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            Err(format!("netsh failed: {} {}", stdout.trim(), stderr.trim()))
+        }
+    }
 }

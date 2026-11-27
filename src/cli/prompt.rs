@@ -43,6 +43,9 @@ pub struct RustrictCli {
     policy_engine: Arc<PolicyExecutionEngine>,
     simulated_inputs: Vec<String>,
     pub is_router_lab: bool,
+    server_hosts: Option<Arc<parking_lot::RwLock<Vec<Host>>>>,
+    event_bus: Option<crate::server::EventBus>,
+    arp_pin_active: bool,
 }
 
 /// Reads password from console with echo disabled to prevent credential leaking
@@ -153,13 +156,36 @@ impl RustrictCli {
                 gateway_mac: iface.gateway_mac,
             };
 
-            let report = crate::core::restore_persistent_blocks_with(
+            struct LiveScannerVerifier<'a> {
+                scanner: &'a crate::scanner::SubnetScanner,
+            }
+            impl<'a> crate::core::TargetIdentityVerifier for LiveScannerVerifier<'a> {
+                fn verify_mac_identity(
+                    &self,
+                    ip: &std::net::Ipv4Addr,
+                    saved_mac: &crate::types::MacAddress,
+                ) -> Result<(), String> {
+                    if let Some(live_mac) = self.scanner.probe_ip(*ip) {
+                        if &live_mac != saved_mac {
+                            return Err(format!(
+                                "MAC identity mismatch (saved: {}, resolved: {}) - possible DHCP reassignment; block skipped",
+                                saved_mac, live_mac
+                            ));
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            let verifier = LiveScannerVerifier { scanner: &scanner };
+
+            let report = crate::core::restore_persistent_blocks_with_verifier(
                 &persistent_state.blocked_hosts,
                 |ip| persistent_state.get_direction(ip),
                 &net_params,
                 &scope,
                 &crate::core::SystemForwardingEnabler,
                 &mut sink,
+                &verifier,
             );
 
             if !report.activated_targets.is_empty() {
@@ -239,6 +265,48 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: false,
+            server_hosts: None,
+            event_bus: None,
+            arp_pin_active: false,
+        }
+    }
+
+    /// Attaches the live REST/WebSocket server's shared host table and event bus to this CLI session.
+    pub fn attach_server_bridge(
+        &mut self,
+        server_hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
+        event_bus: crate::server::EventBus,
+    ) {
+        self.server_hosts = Some(server_hosts);
+        self.event_bus = Some(event_bus);
+        self.sync_server_state();
+    }
+
+    /// Registers or updates a host in the CLI inventory and syncs the server bridge.
+    pub fn register_host(&mut self, host: Host) {
+        if let Some(existing) = self.hosts.iter_mut().find(|h| h.ip == host.ip) {
+            *existing = host;
+        } else {
+            self.hosts.push(host);
+        }
+        self.sync_server_state();
+    }
+
+    /// Synchronizes the current host inventory into the attached API server state if changed.
+    pub fn sync_server_state(&self) {
+        if let Some(ref shared) = self.server_hosts {
+            let mut guard = shared.write();
+            if *guard == self.hosts {
+                return;
+            }
+            *guard = self.hosts.clone();
+        } else if self.event_bus.is_none() {
+            return;
+        }
+        if let Some(ref bus) = self.event_bus {
+            for host in &self.hosts {
+                let _ = bus.publish(crate::server::EngineEvent::HostUpdated(host.clone()));
+            }
         }
     }
 
@@ -311,6 +379,9 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: true,
+            server_hosts: None,
+            event_bus: None,
+            arp_pin_active: false,
         }
     }
 
@@ -410,6 +481,9 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: true,
+            server_hosts: None,
+            event_bus: None,
+            arp_pin_active: false,
         }
     }
 
@@ -486,6 +560,9 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: false,
+            server_hosts: None,
+            event_bus: None,
+            arp_pin_active: false,
         }
     }
 
@@ -762,11 +839,9 @@ impl RustrictCli {
             }
             "add" => self.handle_add(&args[1..]),
             "resilience" => self.handle_resilience(&args[1..]),
-            "tunnel" => self.handle_tunnel(&args[1..]),
             "flows" => self.handle_flows(&args[1..]),
             "alerts" => self.handle_alerts(&args[1..]),
             "attack-graph" => self.handle_attack_graph(&args[1..]),
-            "lab-sim" => self.handle_lab_sim(&args[1..]),
             "router" => self.handle_router(&args[1..]),
             "nic" | "adapter" => self.handle_nic(&args[1..]),
             "clear" | "cls" => {
@@ -781,6 +856,7 @@ impl RustrictCli {
             }
             cmd => println!("{}: command not found. Type 'help' for commands.", cmd),
         }
+        self.sync_server_state();
         true
     }
 
@@ -900,18 +976,22 @@ impl RustrictCli {
 
             print!(
                 "\r  Resolving identities: [{}] {:>3}% ({}/{})  ",
-                bar,
-                percent,
-                resolved,
-                total
+                bar, percent, resolved, total
             );
             let _ = io::stdout().flush();
         };
 
         let new_hosts = if let Some((start, end)) = custom_range {
-            self.scanner.scan_range_with_phases(start, end, is_fresh, progress_cb, resolve_progress_cb)
+            self.scanner.scan_range_with_phases(
+                start,
+                end,
+                is_fresh,
+                progress_cb,
+                resolve_progress_cb,
+            )
         } else {
-            self.scanner.scan_subnet_with_phases(is_fresh, progress_cb, resolve_progress_cb)
+            self.scanner
+                .scan_subnet_with_phases(is_fresh, progress_cb, resolve_progress_cb)
         };
 
         println!(); // Move cursor past progress bar line
@@ -1082,7 +1162,11 @@ impl RustrictCli {
                     );
                     continue;
                 }
-                if host.mac == self.iface.gateway_mac || host.mac.is_zero() || host.mac.is_broadcast() || (host.mac.0[0] & 1 != 0) {
+                if host.mac == self.iface.gateway_mac
+                    || host.mac.is_zero()
+                    || host.mac.is_broadcast()
+                    || (host.mac.0[0] & 1 != 0)
+                {
                     if is_all_selection {
                         continue;
                     }
@@ -1263,7 +1347,11 @@ impl RustrictCli {
                     );
                     continue;
                 }
-                if host.mac == self.iface.gateway_mac || host.mac.is_zero() || host.mac.is_broadcast() || (host.mac.0[0] & 1 != 0) {
+                if host.mac == self.iface.gateway_mac
+                    || host.mac.is_zero()
+                    || host.mac.is_broadcast()
+                    || (host.mac.0[0] & 1 != 0)
+                {
                     if is_all_selection {
                         continue;
                     }
@@ -1345,19 +1433,32 @@ impl RustrictCli {
         // 6. Mutate host state and persistent records for all successfully activated hosts
         let count = activated.len();
         for host in activated {
+            let mut persisted = false;
             if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host.id) {
                 h.status = HostStatus::Blocked(dir);
                 h.persistent_block = true;
-                self.persistent_state.add_blocked(h, dir);
+                if let Err(e) = self.persistent_state.add_blocked(h, dir) {
+                    eprintln!(
+                        "{} Failed to persist state for {}: {}",
+                        "[WARN]".yellow().bold(),
+                        h.ip,
+                        e
+                    );
+                    h.persistent_block = false;
+                } else {
+                    persisted = true;
+                }
             }
             self.spoofer
                 .update_status(&host.ip, HostStatus::Blocked(dir));
+            let tag = if persisted { " [Persistent]" } else { "" };
             if count <= 10 {
                 println!(
-                    "{} Blocked {} ({}) [Persistent]",
+                    "{} Blocked {} ({}){}",
                     "OK".green().bold(),
                     host.ip,
-                    dir.pretty()
+                    dir.pretty(),
+                    tag
                 );
             }
         }
@@ -1418,7 +1519,14 @@ impl RustrictCli {
             if let Some(host) = self.hosts.iter_mut().find(|h| h.id == *id) {
                 host.status = HostStatus::Free;
                 host.persistent_block = false;
-                self.persistent_state.remove_blocked(&host.ip);
+                if let Err(e) = self.persistent_state.remove_blocked(&host.ip) {
+                    eprintln!(
+                        "{} Failed to update persistent state for {}: {}",
+                        "[WARN]".yellow().bold(),
+                        host.ip,
+                        e
+                    );
+                }
                 self.limiter.unlimit(&host.ip);
                 freed_ips.push(host.ip);
                 if free_count <= 10 {
@@ -1573,11 +1681,7 @@ impl RustrictCli {
         // Primary key is IP address: distinct IP addresses must NEVER collapse into one another,
         // even if they share an AP/proxy-ARP MAC address on enterprise/mesh networks.
         for new_h in new_hosts {
-            if let Some(existing) = self
-                .hosts
-                .iter_mut()
-                .find(|h| h.ip == new_h.ip)
-            {
+            if let Some(existing) = self.hosts.iter_mut().find(|h| h.ip == new_h.ip) {
                 existing.mac = new_h.mac;
                 existing.online = true;
                 if new_h.name_source != crate::types::NameSource::Unresolved {
@@ -2409,9 +2513,26 @@ impl RustrictCli {
                 if let Ok(ip) = p.parse::<Ipv4Addr>() {
                     if !self.hosts.iter().any(|h| h.ip == ip) {
                         if let Some(mac) = crate::platform::send_arp(ip) {
-                            let next_id = self.hosts.iter().map(|h| h.id).max().map(|m| m + 1).unwrap_or(0);
-                            let h = Host::new(next_id, ip, mac, "-".to_string(), "On-demand Probe".to_string());
-                            println!("{} Discovered target {} ({}) on-demand", "OK".green().bold(), ip, mac);
+                            let next_id = self
+                                .hosts
+                                .iter()
+                                .map(|h| h.id)
+                                .max()
+                                .map(|m| m + 1)
+                                .unwrap_or(0);
+                            let h = Host::new(
+                                next_id,
+                                ip,
+                                mac,
+                                "-".to_string(),
+                                "On-demand Probe".to_string(),
+                            );
+                            println!(
+                                "{} Discovered target {} ({}) on-demand",
+                                "OK".green().bold(),
+                                ip,
+                                mac
+                            );
                             self.hosts.push(h);
                         }
                     }
@@ -2475,6 +2596,10 @@ impl RustrictCli {
         println!("  free / unblock <id|ip|all>                      Removes limits and unblocks host [Clears persistent rule]");
         println!("  state [status|clear]                            Inspects or clears persistent blocked records and saved state");
         println!("  add <ip> [--mac <mac>]                          Manually adds a host to table");
+        println!("  resilience [on|off|status]                      Layer 2 static ARP pinning and gateway anti-poisoning protection");
+        println!("  flows                                           Inspects live 5-tuple stateful connection flows and byte counters");
+        println!("  alerts [test]                                   Displays real-time blue-team intrusion detection sensor log");
+        println!("  attack-graph                                    Calculates multi-hop attack paths and Crown Jewel exposure");
         println!("  router [capabilities|status|policies|preview|pause|resume|adjust|connect] [...] Router administration via authenticated firewall");
         println!("  nic [status|health|stats|list] [name|index]     Physical network adapter health telemetry and diagnostics");
         println!("  upgrade / update                                Instructions to upgrade rustrict to latest release");
@@ -2597,91 +2722,108 @@ impl RustrictCli {
         let sub = args.first().copied().unwrap_or("status").to_lowercase();
         match sub.as_str() {
             "on" | "enable" => {
-                let guard = crate::resilience::ArpGuard::new(self.iface.gateway, self.iface.gateway_mac);
-                let cmd = guard.format_netsh_lock_command(&self.iface.name);
-                println!(
-                    "{} Layer 2 static ARP pinning activated for gateway {} ({}).",
-                    "[RESILIENCE]".bright_green().bold(),
-                    self.iface.gateway,
-                    self.iface.gateway_mac
-                );
-                println!("  Netsh command: {}", cmd.dimmed());
-                println!(
-                    "{} Router-level administrative bypass exemption verified for operator {}.",
-                    "[EXEMPTION]".bright_cyan().bold(),
-                    self.iface.ip
-                );
+                let guard =
+                    crate::resilience::ArpGuard::new(self.iface.gateway, self.iface.gateway_mac);
+                if self.iface.device_path == "offline" || self.iface.device_path == "inactive" {
+                    println!(
+                        "{} Offline/test mode: skipping netsh execution. Command: {}",
+                        "[RESILIENCE]".yellow().bold(),
+                        guard.format_netsh_lock_command(&self.iface.name).dimmed()
+                    );
+                } else {
+                    match guard.apply_windows_neighbor_lock(&self.iface.name) {
+                        Ok(msg) => {
+                            self.arp_pin_active = true;
+                            println!("{} {}", "[RESILIENCE]".bright_green().bold(), msg);
+                        }
+                        Err(e) => {
+                            println!("{} {}", "[RESILIENCE]".red().bold(), e);
+                        }
+                    }
+                }
+                let exemption_mgr =
+                    crate::resilience::RouterExemptionManager::new(self.admin_provider.clone());
+                match exemption_mgr.enforce_exemption(self.iface.mac, self.iface.ip) {
+                    Ok(msg) => println!(
+                        "{} Router-level administrative bypass exemption enforced: {}",
+                        "[EXEMPTION]".bright_cyan().bold(),
+                        msg
+                    ),
+                    Err(e) => println!(
+                        "{} Router exemption skipped (connect a router provider first): {}",
+                        "[EXEMPTION]".yellow().bold(),
+                        e
+                    ),
+                }
             }
             "off" | "disable" => {
+                let guard =
+                    crate::resilience::ArpGuard::new(self.iface.gateway, self.iface.gateway_mac);
+                if self.arp_pin_active {
+                    let _ = guard.remove_windows_neighbor_lock(&self.iface.name);
+                    self.arp_pin_active = false;
+                }
                 println!(
                     "{} Layer 2 static ARP pinning deactivated.",
                     "[RESILIENCE]".yellow().bold()
                 );
             }
             _ => {
-                println!("{}", "Connection Resilience Subsystem Status:".bright_yellow().bold());
-                println!("  Static ARP Pinning:       {}", "Active & Protected".green().bold());
-                println!("  Gateway ARP Cache:        {} ({})", "Verified Healthy".green().bold(), self.iface.gateway);
-                println!("  Router Admin Exemption:   {} ({})", "Active (Bypass Enforced)".cyan().bold(), self.iface.mac);
-            }
-        }
-    }
-
-    pub fn handle_tunnel(&mut self, args: &[&str]) {
-        let sub = args.first().copied().unwrap_or("status").to_lowercase();
-        match sub.as_str() {
-            "up" | "start" | "connect" => {
-                let endpoint_str = args.get(1).copied().unwrap_or("192.168.1.1:51820");
-                let endpoint: std::net::SocketAddr = endpoint_str.parse().unwrap_or_else(|_| {
-                    std::net::SocketAddr::new(std::net::IpAddr::V4(self.iface.gateway), 51820)
-                });
-                let config = crate::resilience::tunnel::ResilientTunnelConfig {
-                    endpoint,
-                    psk: [0x42; 32],
-                    keepalive_secs: 25,
-                };
-                let tunnel = crate::resilience::tunnel::ResilientTunnel::new(config);
-                let hs = tunnel.craft_handshake(1001);
+                let exemption_mgr =
+                    crate::resilience::RouterExemptionManager::new(self.admin_provider.clone());
+                let exempt = exemption_mgr.is_exempt(self.iface.mac);
                 println!(
-                    "{} Overlay tunnel established to {} (Handshake: {} bytes).",
-                    "[TUNNEL]".bright_green().bold(),
-                    endpoint,
-                    hs.len()
+                    "{}",
+                    "Connection Resilience Subsystem Status:"
+                        .bright_yellow()
+                        .bold()
                 );
-                println!("  Keepalive heartbeat: Active (every 25s, dynamic roaming enabled).");
-            }
-            "down" | "stop" | "disconnect" => {
                 println!(
-                    "{} Overlay tunnel disconnected.",
-                    "[TUNNEL]".yellow().bold()
+                    "  Static ARP Pinning:       {}",
+                    if self.arp_pin_active {
+                        "Active & Protected".green().bold()
+                    } else {
+                        "Inactive (run 'resilience on')".white().bold()
+                    }
                 );
-            }
-            _ => {
-                println!("{}", "Roaming Overlay Tunnel Daemon Status:".bright_yellow().bold());
-                println!("  Tunnel State:      {}", "Idle / Standby".white().bold());
-                println!("  Default Endpoint:  {}:51820", self.iface.gateway);
-                println!("  Roaming Detector:  {} (Monitors default route migrations)", "Active".green().bold());
-                println!("  Keepalive Timer:   25s");
+                println!(
+                    "  Gateway Target:           {} ({})",
+                    self.iface.gateway, self.iface.gateway_mac
+                );
+                println!(
+                    "  Router Admin Exemption:   {}",
+                    if exempt {
+                        format!("Active ({})", self.iface.mac).cyan().bold()
+                    } else {
+                        "Not Active".white().bold()
+                    }
+                );
             }
         }
     }
 
     pub fn handle_flows(&mut self, _args: &[&str]) {
-        println!("{}", "Active 5-Tuple Network Conversations:".bright_yellow().bold());
-        let mut tracker = crate::monitor::FlowTracker::new(60);
-        let sample_key = crate::monitor::FlowKey {
-            src_ip: self.iface.ip,
-            dst_ip: self.iface.gateway,
-            src_port: 54321,
-            dst_port: 443,
-            proto: 6,
-        };
-        tracker.record_packet(&sample_key, 512, crate::monitor::FlowDirection::Outbound, 1000);
-        tracker.record_packet(&sample_key, 2048, crate::monitor::FlowDirection::Inbound, 1001);
+        println!(
+            "{}",
+            "Active 5-Tuple Network Conversations:"
+                .bright_yellow()
+                .bold()
+        );
+        let flows = self.limiter.snapshot_flows();
+        if flows.is_empty() {
+            println!(
+                "  {} No live WinDivert flows captured yet (enable MITM 'limit' or 'block' on a target to inspect forwarded packets).",
+                "[INFO]".cyan().bold()
+            );
+            return;
+        }
 
-        println!("  {:<22} {:<22} {:<8} {:<12} {:<12} {}", "Source", "Destination", "Proto", "Tx Bytes", "Rx Bytes", "Packets");
+        println!(
+            "  {:<22} {:<22} {:<8} {:<12} {:<12} Packets",
+            "Source", "Destination", "Proto", "Tx Bytes", "Rx Bytes"
+        );
         println!("  {}", "-".repeat(88));
-        for (k, s) in tracker.active_flows() {
+        for (k, s) in flows {
             let proto_str = match k.proto {
                 6 => "TCP",
                 17 => "UDP",
@@ -2702,82 +2844,131 @@ impl RustrictCli {
 
     pub fn handle_alerts(&mut self, args: &[&str]) {
         let is_test = args.iter().any(|a| a.eq_ignore_ascii_case("test"));
-        println!("{}", "Blue-Team Intrusion Detection Sensor Log:".bright_yellow().bold());
-        println!("  {:<24} {:<10} {:<24} {}", "Timestamp", "Severity", "Detector", "Event Summary");
-        println!("  {}", "-".repeat(88));
         println!(
-            "  {:<24} {:<10} {:<24} {}",
-            "System Startup",
-            "INFO".green().bold(),
-            "Sensory Array",
-            "Passive ARP/DHCP/DNS anomaly monitors active on adapter"
+            "{}",
+            "Security Posture & Intrusion Sensor Log:"
+                .bright_yellow()
+                .bold()
         );
-        if is_test {
+        println!(
+            "  {:<24} {:<10} {:<24} Event Summary",
+            "Timestamp/Target", "Severity", "Detector"
+        );
+        println!("  {}", "-".repeat(88));
+        if self.findings.is_empty() && !is_test {
+            println!("  (No active posture findings recorded. Run 'audit' or 'scan --ports' to evaluate targets.)");
+        }
+        for finding in &self.findings {
             println!(
                 "  {:<24} {:<10} {:<24} {}",
-                "Simulated Test",
-                "HIGH".red().bold(),
-                "DnsAnomalyEngine",
-                "High entropy subdomain detected: tunnel.lab-sim.local (Entropy: 4.3 bits)"
+                finding.target_ip,
+                finding.severity.badge().red().bold(),
+                finding.rule_id,
+                finding.title
             );
+        }
+        if is_test {
+            let engine = crate::defense::DnsAnomalyEngine::new(4.0, 50);
+            if let Some(alert) =
+                engine.evaluate_domain("a9f8e7d6c5b4a3928170z1x2.tunnel.test.local")
+            {
+                let summary = match alert {
+                    crate::defense::DnsAnomalyAlert::HighEntropySubdomain {
+                        domain,
+                        entropy,
+                        ..
+                    } => {
+                        format!("{} (Entropy: {:.2} bits)", domain, entropy)
+                    }
+                    crate::defense::DnsAnomalyAlert::ExcessiveLabelLength {
+                        domain,
+                        length,
+                        ..
+                    } => {
+                        format!("{} (Label length: {})", domain, length)
+                    }
+                };
+                println!(
+                    "  {:<24} {:<10} {:<24} {}",
+                    "Live Test",
+                    "HIGH".red().bold(),
+                    "DnsAnomalyEngine",
+                    summary
+                );
+                if let Some(ref bus) = self.event_bus {
+                    let _ = bus.publish(crate::server::EngineEvent::SystemAlert {
+                        severity: "high".into(),
+                        title: "DNS Tunneling / High-Entropy Domain".into(),
+                        details: summary,
+                    });
+                }
+            }
         }
     }
 
     pub fn handle_attack_graph(&mut self, _args: &[&str]) {
-        println!("{}", "Attack Path Graph & Crown Jewel Analysis:".bright_yellow().bold());
+        println!(
+            "{}",
+            "Attack Path Graph & Crown Jewel Analysis:"
+                .bright_yellow()
+                .bold()
+        );
+        if self.hosts.is_empty() && self.services.is_empty() {
+            println!(
+                "  {} No scanned hosts/services in inventory yet. Run 'scan --ports' first to discover network assets.",
+                "[INFO]".cyan().bold()
+            );
+            return;
+        }
+
         let mut graph = crate::probes::AttackGraph::new();
         let operator_node = crate::probes::AttackNode::Host(self.iface.ip);
         let gateway_node = crate::probes::AttackNode::CrownJewel(self.iface.gateway);
 
         graph.add_node(operator_node.clone());
         graph.add_node(gateway_node.clone());
-        graph.add_edge(
-            operator_node.clone(),
-            gateway_node.clone(),
-            crate::probes::AttackEdge::LateralMovement("Management-Interface:443".into()),
-        );
+
+        for host in &self.hosts {
+            let h_node = if host.ip == self.iface.gateway {
+                gateway_node.clone()
+            } else {
+                crate::probes::AttackNode::Host(host.ip)
+            };
+            graph.add_node(h_node.clone());
+            if let Some(svcs) = self.services.get(&host.ip) {
+                for svc in svcs {
+                    let label = format!("{}:{}", svc.service_name, svc.port);
+                    graph.add_edge(
+                        operator_node.clone(),
+                        h_node.clone(),
+                        crate::probes::AttackEdge::LateralMovement(label.clone()),
+                    );
+                    if host.ip != self.iface.gateway {
+                        graph.add_edge(
+                            h_node.clone(),
+                            gateway_node.clone(),
+                            crate::probes::AttackEdge::LateralMovement(format!(
+                                "Pivot via {}",
+                                label
+                            )),
+                        );
+                    }
+                }
+            }
+        }
 
         let paths = graph.find_paths_to_crown_jewel(&operator_node);
-        println!("  Discovered Pathways to Crown Jewels: (Total: {})", paths.len());
-        for (i, p) in paths.iter().enumerate() {
+        println!(
+            "  Discovered Pathways to Crown Jewels: (Total: {})",
+            paths.len()
+        );
+        for (i, p) in paths.iter().take(10).enumerate() {
             let path_str: Vec<String> = p.iter().map(|n| format!("{:?}", n)).collect();
-            println!("    Path {}: {}", i + 1, path_str.join(" ──▶ ").bright_cyan());
-        }
-    }
-
-    pub fn handle_lab_sim(&mut self, args: &[&str]) {
-        if args.is_empty() {
-            println!("Usage: lab-sim <TARGET_IP> [VECTOR]");
-            println!("Vectors: default-creds, weak-perms, unquoted-path, sudo");
-            return;
-        }
-
-        let target_ip: std::net::Ipv4Addr = match args[0].parse() {
-            Ok(ip) => ip,
-            Err(e) => {
-                println!("{} Invalid IP address: {}", "[ERR]".red().bold(), e);
-                return;
-            }
-        };
-
-        let runner = crate::core::LabSimulationRunner::new();
-        let config = crate::core::LabSimulationConfig {
-            target_ip,
-            vector: crate::core::PrivilegeVector::DefaultCredentials,
-        };
-
-        match runner.run_simulation(&config, &self.scope) {
-            Ok(result) => {
-                println!("{}", "Lab Privilege Escalation Simulation Completed:".bright_green().bold());
-                println!("  Target:    {}", result.target_ip.to_string().bright_white());
-                println!("  Vector:    {:?}", result.vector);
-                println!("  Detection: {}", if result.detected_by_blue_team { "DETECTED & BLOCKED BY SENSORS".green().bold() } else { "UNDETECTED".red() });
-                println!("  Audit Log: {}", result.audit_log.dimmed());
-            }
-            Err(e) => {
-                println!("{} Scope Security Lockout: {:?}", "[FAIL-CLOSED]".bright_red().bold(), e);
-                println!("  Simulations are strictly prohibited on production endpoints outside authorized lab CIDRs.");
-            }
+            println!(
+                "    Path {}: {}",
+                i + 1,
+                path_str.join(" ──▶ ").bright_cyan()
+            );
         }
     }
 
@@ -4667,13 +4858,21 @@ impl RustrictCli {
                 }
             }
             "dhcp" => {
-                println!("{}", "Router DHCP Leases & Static Reservations:".bright_yellow().bold());
+                println!(
+                    "{}",
+                    "Router DHCP Leases & Static Reservations:"
+                        .bright_yellow()
+                        .bold()
+                );
                 match self.admin_provider.list_dhcp_leases() {
                     Ok(leases) => {
                         if leases.is_empty() {
                             println!("  No active DHCP leases or static bindings found.");
                         } else {
-                            println!("  {:<16} {:<18} {:<24} {}", "IP Address", "MAC Address", "Hostname", "Type");
+                            println!(
+                                "  {:<16} {:<18} {:<24} Type",
+                                "IP Address", "MAC Address", "Hostname"
+                            );
                             println!("  {}", "-".repeat(70));
                             for l in leases {
                                 println!(
@@ -4681,38 +4880,69 @@ impl RustrictCli {
                                     l.ip.to_string().bright_cyan(),
                                     l.mac.to_string().bright_white(),
                                     l.hostname.as_deref().unwrap_or("-"),
-                                    if l.is_static { "Static Reservation".green().bold() } else { "Dynamic Lease".normal() }
+                                    if l.is_static {
+                                        "Static Reservation".green().bold()
+                                    } else {
+                                        "Dynamic Lease".normal()
+                                    }
                                 );
                             }
                         }
                     }
                     Err(e) => {
-                        println!("{} Failed to query DHCP leases: {}", "[ERR]".red().bold(), e);
+                        println!(
+                            "{} Failed to query DHCP leases: {}",
+                            "[ERR]".red().bold(),
+                            e
+                        );
                     }
                 }
             }
             "nat" => {
-                println!("{}", "Router NAT Port Forwards & Routing Table:".bright_yellow().bold());
+                println!(
+                    "{}",
+                    "Router NAT Port Forwards & Routing Table:"
+                        .bright_yellow()
+                        .bold()
+                );
                 match self.admin_provider.list_port_forwards() {
                     Ok(rules) => {
                         println!("  Port Forwarding Rules: (Total: {})", rules.len());
                         for r in rules {
-                            println!("    • {} ({:?}): ext :{} -> {}:{}", r.name.bold(), r.proto, r.external_port, r.internal_ip, r.internal_port);
+                            println!(
+                                "    • {} ({:?}): ext :{} -> {}:{}",
+                                r.name.bold(),
+                                r.proto,
+                                r.external_port,
+                                r.internal_ip,
+                                r.internal_port
+                            );
                         }
                     }
                     Err(e) => {
-                        println!("{} Failed to query port forwards: {}", "[ERR]".red().bold(), e);
+                        println!(
+                            "{} Failed to query port forwards: {}",
+                            "[ERR]".red().bold(),
+                            e
+                        );
                     }
                 }
                 match self.admin_provider.list_static_routes() {
                     Ok(routes) => {
                         println!("  Static Routes: (Total: {})", routes.len());
                         for r in routes {
-                            println!("    • {}/{} via {} (metric: {})", r.destination, r.netmask, r.gateway, r.metric);
+                            println!(
+                                "    • {}/{} via {} (metric: {})",
+                                r.destination, r.netmask, r.gateway, r.metric
+                            );
                         }
                     }
                     Err(e) => {
-                        println!("{} Failed to query static routes: {}", "[ERR]".red().bold(), e);
+                        println!(
+                            "{} Failed to query static routes: {}",
+                            "[ERR]".red().bold(),
+                            e
+                        );
                     }
                 }
             }
@@ -4721,7 +4951,10 @@ impl RustrictCli {
                     "# Rustrict Router Configuration Snapshot\nsyslog enable\nfirewall drop invalid\n",
                     self.admin_provider.name(),
                 );
-                println!("{} Router configuration snapshot captured.", "[BACKUP]".bright_green().bold());
+                println!(
+                    "{} Router configuration snapshot captured.",
+                    "[BACKUP]".bright_green().bold()
+                );
                 println!("  Snapshot ID:   {}", snap.id.bright_cyan());
                 println!("  Provider:      {}", snap.provider_name.bright_white());
                 println!("  Fingerprint:   {} (SHA-256)", snap.sha256.dimmed());
@@ -4735,8 +4968,13 @@ impl RustrictCli {
                     "rule 1\n  action drop\n",
                     self.admin_provider.name(),
                 );
-                let diff = crate::gateway::admin::config_backup::ConfigBackupEngine::compute_diff(&v1, &v2);
-                println!("{}", "Router Configuration Diff Delta:".bright_yellow().bold());
+                let diff = crate::gateway::admin::config_backup::ConfigBackupEngine::compute_diff(
+                    &v1, &v2,
+                );
+                println!(
+                    "{}",
+                    "Router Configuration Diff Delta:".bright_yellow().bold()
+                );
                 for rem in &diff.removed_lines {
                     println!("  {}", format!("- {}", rem).red());
                 }

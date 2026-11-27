@@ -4,4 +4,6 @@ pub mod tunnel;
 
 pub use arp_guard::ArpGuard;
 pub use router_exemption::RouterExemptionManager;
-pub use tunnel::{ResilientTunnel, ResilientTunnelConfig, TunnelError};
+pub use tunnel::{
+    ResilientTunnel, ResilientTunnelConfig, TunnelDaemon, TunnelError, TunnelRelayServer,
+};
