@@ -16,7 +16,8 @@ fn sample_host() -> Host {
 async fn test_event_bus_broadcast() {
     let bus = EventBus::new(100);
     let mut rx = bus.subscribe();
-    bus.publish(EngineEvent::HostDiscovered(sample_host())).unwrap();
+    bus.publish(EngineEvent::HostDiscovered(sample_host()))
+        .unwrap();
     let received = rx.recv().await.unwrap();
     assert!(matches!(received, EngineEvent::HostDiscovered(_)));
 }
@@ -26,7 +27,8 @@ async fn test_event_bus_multiple_subscribers() {
     let bus = EventBus::new(50);
     let mut rx1 = bus.subscribe();
     let mut rx2 = bus.subscribe();
-    bus.publish(EngineEvent::SystemNotice("Server started".into())).unwrap();
+    bus.publish(EngineEvent::SystemNotice("Server started".into()))
+        .unwrap();
     let msg1 = rx1.recv().await.unwrap();
     let msg2 = rx2.recv().await.unwrap();
     assert!(matches!(msg1, EngineEvent::SystemNotice(_)));

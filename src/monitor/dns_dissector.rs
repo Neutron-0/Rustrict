@@ -50,6 +50,10 @@ impl DnsDissector {
         let qtype = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
         let qname = labels.join(".");
 
-        Some(DnsQuery { tx_id, qname, qtype })
+        Some(DnsQuery {
+            tx_id,
+            qname,
+            qtype,
+        })
     }
 }

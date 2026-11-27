@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use serde::{Deserialize, Serialize};
 
 use crate::types::MacAddress;
 
@@ -60,7 +60,13 @@ impl ArpSpoofDetector {
             existing.last_seen = now;
             None
         } else {
-            self.bindings.insert(ip, BindingRecord { mac, last_seen: now });
+            self.bindings.insert(
+                ip,
+                BindingRecord {
+                    mac,
+                    last_seen: now,
+                },
+            );
             None
         }
     }

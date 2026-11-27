@@ -18,10 +18,18 @@ fn test_attack_graph_pathfinding_to_crown_jewel() {
     graph.add_node(node_admin.clone());
 
     // Lateral move from workstation to dev server via unencrypted telnet
-    graph.add_edge(node_entry.clone(), node_dev.clone(), AttackEdge::LateralMovement("telnet:23".into()));
+    graph.add_edge(
+        node_entry.clone(),
+        node_dev.clone(),
+        AttackEdge::LateralMovement("telnet:23".into()),
+    );
 
     // Privilege escalation from dev server to router admin via weak default credentials
-    graph.add_edge(node_dev.clone(), node_admin.clone(), AttackEdge::PrivilegeEscalation("default_ssh_key".into()));
+    graph.add_edge(
+        node_dev.clone(),
+        node_admin.clone(),
+        AttackEdge::PrivilegeEscalation("default_ssh_key".into()),
+    );
 
     // 1. Path finding from entry to crown jewel
     let paths = graph.find_paths_to_crown_jewel(&node_entry);

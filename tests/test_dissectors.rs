@@ -12,11 +12,8 @@ fn test_dns_dissector_query_parsing() {
         0x00, 0x00, // Authority RRs: 0
         0x00, 0x00, // Additional RRs: 0
         // QNAME: 3 "api" 6 "github" 3 "com" 0
-        0x03, b'a', b'p', b'i',
-        0x06, b'g', b'i', b't', b'h', b'u', b'b',
-        0x03, b'c', b'o', b'm',
-        0x00,
-        0x00, 0x01, // Type: A (1)
+        0x03, b'a', b'p', b'i', 0x06, b'g', b'i', b't', b'h', b'u', b'b', 0x03, b'c', b'o', b'm',
+        0x00, 0x00, 0x01, // Type: A (1)
         0x00, 0x01, // Class: IN (1)
     ];
 
@@ -50,8 +47,8 @@ fn test_tls_sni_dissector() {
 
     let mut client_hello = Vec::new();
     client_hello.extend_from_slice(&[0x03, 0x03]); // Client version TLS 1.2
-    client_hello.extend_from_slice(&[0u8; 32]);    // Client random (32 bytes)
-    client_hello.push(0x00);                       // Session ID length: 0
+    client_hello.extend_from_slice(&[0u8; 32]); // Client random (32 bytes)
+    client_hello.push(0x00); // Session ID length: 0
     client_hello.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // Cipher suites: len 2, TLS_AES_128_GCM_SHA256
     client_hello.extend_from_slice(&[0x01, 0x00]); // Compression methods: len 1, 0x00
     client_hello.extend_from_slice(&(extensions.len() as u16).to_be_bytes());

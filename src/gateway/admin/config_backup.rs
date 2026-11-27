@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
-use serde::{Deserialize, Serialize};
 
 /// Represents an immutable configuration snapshot captured from a router.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,14 +24,12 @@ pub struct ConfigDiff {
 pub struct ConfigBackupEngine;
 
 impl ConfigBackupEngine {
-    /// Hashes the raw content to produce a deterministic fingerprint.
+    /// Computes authentic SHA-256 fingerprint for configuration content.
     pub fn compute_fingerprint(data: &str) -> String {
-        use std::hash::{Hash, Hasher};
-        let mut h1 = std::collections::hash_map::DefaultHasher::new();
-        let mut h2 = std::collections::hash_map::DefaultHasher::new();
-        data.hash(&mut h1);
-        (data.len() as u64).hash(&mut h2);
-        format!("{:016x}{:016x}", h1.finish(), h2.finish())
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(data.as_bytes());
+        format!("{:x}", hasher.finalize())
     }
 
     /// Captures a new configuration snapshot from raw configuration text.

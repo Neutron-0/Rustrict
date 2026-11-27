@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::Ipv4Addr;
-use serde::{Deserialize, Serialize};
 
 /// Represents an asset, privilege boundary, or high-value target in the attack graph.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

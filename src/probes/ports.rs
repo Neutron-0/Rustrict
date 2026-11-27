@@ -1,6 +1,7 @@
 use rayon::prelude::*;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::core::assessment::{PortStatus, ServiceEntry};
@@ -77,10 +78,12 @@ pub fn parse_ports_arg(arg: &str) -> Result<Vec<u16>, String> {
                 .trim()
                 .parse()
                 .map_err(|e| format!("Invalid port number: {}", e))?;
+            if start == 0 || end == 0 {
+                return Err("Port 0 is reserved and cannot be scanned".into());
+            }
             if start > end {
                 return Err(format!("Invalid port range: {}-{}", start, end));
             }
-            // Limit range expansion to at most 1024 ports per range chunk to prevent thread exhaustion
             let count = (end as u32) - (start as u32) + 1;
             if count > 2048 {
                 return Err(format!(
@@ -97,6 +100,9 @@ pub fn parse_ports_arg(arg: &str) -> Result<Vec<u16>, String> {
             let port: u16 = trimmed
                 .parse()
                 .map_err(|e| format!("Invalid port: {}", e))?;
+            if port == 0 {
+                return Err("Port 0 is reserved and cannot be scanned".into());
+            }
             if !ports.contains(&port) {
                 ports.push(port);
             }
@@ -107,14 +113,58 @@ pub fn parse_ports_arg(arg: &str) -> Result<Vec<u16>, String> {
         return Err("No valid ports specified".into());
     }
 
+    if ports.len() > 4096 {
+        return Err("Total ports to scan exceeds global budget limit of 4096 ports".into());
+    }
+
     Ok(ports)
+}
+
+fn read_banner_loop<R: Read>(mut stream: R, max_bytes: usize, timeout: Duration) -> Option<String> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    let start = std::time::Instant::now();
+
+    loop {
+        if start.elapsed() >= timeout || buf.len() >= max_bytes {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(2).any(|w| w == b"\r\n") || buf.contains(&b'\n') {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if !buf.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+
+    if buf.is_empty() {
+        None
+    } else {
+        let text = String::from_utf8_lossy(&buf);
+        text.lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().to_string())
+    }
 }
 
 pub fn probe_tcp_port(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ServiceEntry> {
     let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(400)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
 
     let service_name = get_service_name_for_port(port);
@@ -126,30 +176,18 @@ pub fn probe_tcp_port(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<Serv
         let req =
             b"HEAD / HTTP/1.0\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n\r\n";
         if stream.write_all(req).is_ok() {
-            let mut buf = [0u8; 1024];
-            if let Ok(n) = stream.read(&mut buf) {
-                if n > 0 {
-                    let resp = String::from_utf8_lossy(&buf[..n]);
-                    for line in resp.lines() {
-                        if line.to_ascii_lowercase().starts_with("server:") {
-                            banner = Some(line.trim().to_string());
-                            break;
-                        }
+            if let Some(resp) = read_banner_loop(&mut stream, 1024, Duration::from_millis(600)) {
+                for line in resp.lines() {
+                    if line.to_ascii_lowercase().starts_with("server:") {
+                        banner = Some(line.trim().to_string());
+                        break;
                     }
                 }
             }
         }
     } else if port == 21 || port == 22 || port == 25 || port == 110 {
         // Protocols that speak first with a greeting banner
-        let mut buf = [0u8; 512];
-        if let Ok(n) = stream.read(&mut buf) {
-            if n > 0 {
-                let greeting = String::from_utf8_lossy(&buf[..n]);
-                if let Some(first_line) = greeting.lines().next() {
-                    banner = Some(first_line.trim().to_string());
-                }
-            }
-        }
+        banner = read_banner_loop(&mut stream, 512, Duration::from_millis(600));
     }
 
     Some(ServiceEntry {
@@ -170,14 +208,32 @@ pub fn scan_host_ports<F>(
 where
     F: Fn(usize, usize) + Sync + Send,
 {
+    let dummy_cancel = AtomicBool::new(false);
+    scan_host_ports_cancellable(ip, ports, timeout, &dummy_cancel, on_progress)
+}
+
+pub fn scan_host_ports_cancellable<F>(
+    ip: Ipv4Addr,
+    ports: &[u16],
+    timeout: Duration,
+    cancel: &AtomicBool,
+    on_progress: F,
+) -> Vec<ServiceEntry>
+where
+    F: Fn(usize, usize) + Sync + Send,
+{
     let total = ports.len();
-    let scanned = std::sync::atomic::AtomicUsize::new(0);
+    let scanned = AtomicUsize::new(0);
 
     let mut open_services: Vec<ServiceEntry> = ports
         .par_iter()
         .filter_map(|&port| {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+
             let res = probe_tcp_port(ip, port, timeout);
-            let done = scanned.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let done = scanned.fetch_add(1, Ordering::Relaxed) + 1;
             if done.is_multiple_of(5) || done == total {
                 on_progress(done, total);
             }
@@ -188,4 +244,56 @@ where
 
     open_services.sort_by_key(|s| s.port);
     open_services
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ports_arg_rejects_port_zero() {
+        assert!(parse_ports_arg("0").is_err());
+        assert!(parse_ports_arg("80,0,443").is_err());
+        assert!(parse_ports_arg("0-100").is_err());
+    }
+
+    #[test]
+    fn test_parse_ports_arg_validates_ranges_and_budget() {
+        let ports = parse_ports_arg("80, 443, 8000-8005").unwrap();
+        assert_eq!(ports.len(), 8);
+        assert!(ports.contains(&80));
+        assert!(ports.contains(&443));
+        assert!(ports.contains(&8005));
+
+        // Range exceeding single range chunk limit (2048)
+        assert!(parse_ports_arg("1-2500").is_err());
+    }
+
+    #[test]
+    fn test_scan_host_ports_cancellation_honored() {
+        let cancel = AtomicBool::new(true); // already cancelled
+        let ports = vec![80, 443, 8080];
+        let results = scan_host_ports_cancellable(
+            Ipv4Addr::new(127, 0, 0, 1),
+            &ports,
+            Duration::from_millis(100),
+            &cancel,
+            |_, _| {},
+        );
+        assert!(
+            results.is_empty(),
+            "Cancelled scan must return immediately with 0 results"
+        );
+    }
+
+    #[test]
+    fn test_read_banner_loop_extracts_crlf_banner() {
+        let banner_data = b"220 mail.example.com ESMTP Postfix\r\n250-SIZE 1024\r\n";
+        let cursor = std::io::Cursor::new(banner_data.to_vec());
+        let banner = read_banner_loop(cursor, 512, Duration::from_millis(500));
+        assert_eq!(
+            banner,
+            Some("220 mail.example.com ESMTP Postfix".to_string())
+        );
+    }
 }

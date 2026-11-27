@@ -17,7 +17,14 @@ fn test_500_hosts_scan_phases_and_progress() {
     let start_u32 = u32::from(Ipv4Addr::new(10, 76, 112, 2));
     for i in 0..500 {
         let ip = Ipv4Addr::from(start_u32 + i);
-        let mac = MacAddress([0x00, 0x11, 0x22, ((i >> 16) & 0xff) as u8, ((i >> 8) & 0xff) as u8, (i & 0xff) as u8]);
+        let mac = MacAddress([
+            0x00,
+            0x11,
+            0x22,
+            ((i >> 16) & 0xff) as u8,
+            ((i >> 8) & 0xff) as u8,
+            (i & 0xff) as u8,
+        ]);
         simulated_hosts.insert(ip, mac);
     }
 
@@ -83,7 +90,10 @@ fn test_adaptive_spoofer_high_density_targets() {
     // Mode toggle between Mitm and Blackhole
     spoofer.set_mode(SpooferMode::Blackhole);
     assert_eq!(spoofer.mode(), SpooferMode::Blackhole);
-    assert_eq!(BLACKHOLE_MAC, MacAddress([0x02, 0xbf, 0x00, 0x00, 0x00, 0x01]));
+    assert_eq!(
+        BLACKHOLE_MAC,
+        MacAddress([0x02, 0xbf, 0x00, 0x00, 0x00, 0x01])
+    );
 
     spoofer.set_mode(SpooferMode::Mitm);
     assert_eq!(spoofer.mode(), SpooferMode::Mitm);

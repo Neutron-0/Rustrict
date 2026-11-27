@@ -6,7 +6,9 @@ use std::time::Duration;
 /// preventing multi-second thread blocking and system unresponsiveness during large subnet scans.
 pub fn query_reverse_dns_via_gateway(ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> Option<String> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.set_read_timeout(Some(Duration::from_millis(45))).ok()?;
+    socket
+        .set_read_timeout(Some(Duration::from_millis(45)))
+        .ok()?;
 
     let octets = ip.octets();
     let ptr_name = format!(
@@ -19,11 +21,11 @@ pub fn query_reverse_dns_via_gateway(ip: Ipv4Addr, gateway_ip: Ipv4Addr) -> Opti
     let tx_id = 0x5a31u16.to_be_bytes();
     packet.extend_from_slice(&[
         tx_id[0], tx_id[1], // Transaction ID
-        0x01, 0x00,         // Flags: Standard query, recursion desired
-        0x00, 0x01,         // Questions: 1
-        0x00, 0x00,         // Answer RRs: 0
-        0x00, 0x00,         // Authority RRs: 0
-        0x00, 0x00,         // Additional RRs: 0
+        0x01, 0x00, // Flags: Standard query, recursion desired
+        0x00, 0x01, // Questions: 1
+        0x00, 0x00, // Answer RRs: 0
+        0x00, 0x00, // Authority RRs: 0
+        0x00, 0x00, // Additional RRs: 0
     ]);
 
     for part in ptr_name.split('.') {

@@ -14,7 +14,11 @@ fn test_shannon_entropy_and_dns_tunneling_detection() {
     let alert = engine.evaluate_domain(tunneling_domain);
     assert!(alert.is_some());
     match alert.unwrap() {
-        DnsAnomalyAlert::HighEntropySubdomain { domain, entropy, label } => {
+        DnsAnomalyAlert::HighEntropySubdomain {
+            domain,
+            entropy,
+            label,
+        } => {
             assert_eq!(domain, tunneling_domain);
             assert_eq!(label, "a8f7e3c9b1d4e2f6a0c5b3d1e4f2a7c9");
             assert!(entropy >= 3.8);
@@ -23,7 +27,8 @@ fn test_shannon_entropy_and_dns_tunneling_detection() {
     }
 
     // 3. Excessively long label anomaly
-    let long_label_domain = "this-is-an-unusually-long-single-subdomain-label-exceeding-threshold.example.com";
+    let long_label_domain =
+        "this-is-an-unusually-long-single-subdomain-label-exceeding-threshold.example.com";
     let alert_long = engine.evaluate_domain(long_label_domain);
     assert!(alert_long.is_some());
     match alert_long.unwrap() {

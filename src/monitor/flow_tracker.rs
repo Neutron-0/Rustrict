@@ -1,6 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FlowKey {
@@ -19,7 +19,7 @@ struct CanonicalFlowKey {
 }
 
 impl FlowKey {
-    fn to_canonical(&self) -> (CanonicalFlowKey, bool) {
+    fn to_canonical(self) -> (CanonicalFlowKey, bool) {
         let ep1 = (self.src_ip, self.src_port);
         let ep2 = (self.dst_ip, self.dst_port);
         if ep1 <= ep2 {
@@ -74,13 +74,11 @@ impl FlowTracker {
     }
 
     /// Records an observed network packet against the bidirectional flow table.
-    pub fn record_packet(
-        &mut self,
-        key: &FlowKey,
-        bytes: u64,
-        direction: FlowDirection,
-        now: u64,
-    ) {
+    /// Automatically reaps idle flows when table exceeds 4096 entries to bound memory.
+    pub fn record_packet(&mut self, key: &FlowKey, bytes: u64, direction: FlowDirection, now: u64) {
+        if self.table.len() >= 4096 {
+            self.reap_idle_flows(now);
+        }
         let (canonical, is_orig) = key.to_canonical();
         let entry = self.table.entry(canonical).or_insert_with(|| {
             let primary_key = if is_orig {

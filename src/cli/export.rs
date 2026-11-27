@@ -14,6 +14,15 @@ pub struct JsonAssessmentReport<'a> {
     pub findings: &'a [AuditFinding],
 }
 
+fn escape_md_cell(val: &str) -> String {
+    val.replace('|', "\\|")
+        .replace('\r', "")
+        .replace('\n', " ")
+        .chars()
+        .filter(|&c| c >= ' ' || c == '\t')
+        .collect()
+}
+
 /// Generates an executive assessment summary in Markdown format.
 pub fn export_markdown(
     scope: &ScopeManager,
@@ -107,16 +116,14 @@ pub fn export_markdown(
             if let Some(entries) = services.get(ip) {
                 for s in entries {
                     let banner = s.banner.as_deref().unwrap_or("-");
-                    let clean_banner = banner
-                        .replace('|', "\\|")
-                        .replace('\n', " ")
-                        .replace('\r', "");
+                    let clean_banner = escape_md_cell(banner);
+                    let clean_svc = escape_md_cell(&s.service_name);
                     out.push_str(&format!(
                         "| `{}` | `{}` | {} | {} | {} |\n",
                         ip,
                         s.port,
-                        s.transport.to_uppercase(),
-                        s.service_name,
+                        escape_md_cell(&s.transport.to_uppercase()),
+                        clean_svc,
                         clean_banner
                     ));
                 }
@@ -136,7 +143,11 @@ pub fn export_markdown(
             let port_str = f.port.map(|p| format!(":{}", p)).unwrap_or_default();
             out.push_str(&format!(
                 "| **{:?}** | `{}` | `{}`{port_str} | {} | {} |\n",
-                f.severity, f.rule_id, f.target_ip, f.title, f.remediation
+                f.severity,
+                escape_md_cell(&f.rule_id),
+                f.target_ip,
+                escape_md_cell(&f.title),
+                escape_md_cell(&f.remediation)
             ));
         }
         out.push_str("\n### Detailed Findings\n\n");
@@ -170,7 +181,7 @@ pub fn export_json(
 ) -> Result<String, serde_json::Error> {
     let report = JsonAssessmentReport {
         tool: "Rustrict",
-        version: "2.0.0",
+        version: env!("CARGO_PKG_VERSION"),
         scope,
         services,
         findings,
@@ -251,7 +262,7 @@ pub fn export_sarif(findings: &[AuditFinding]) -> Result<String, serde_json::Err
                 "tool": {
                     "driver": {
                         "name": "Rustrict",
-                        "version": "2.0.0",
+                        "version": env!("CARGO_PKG_VERSION"),
                         "informationUri": "https://github.com/Neutron-0/Rustrict",
                         "rules": rules
                     }
