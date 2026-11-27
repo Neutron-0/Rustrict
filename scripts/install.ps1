@@ -21,7 +21,7 @@
 
 [CmdletBinding()]
 param(
-    [string]$Version = "",
+    [string]$Version = "2.0.2",
     [string]$InstallDir = "$env:LOCALAPPDATA\Programs\rustrict\bin",
     [string]$LocalArchive = "",
     [switch]$SkipChecksum = $false,
@@ -161,31 +161,21 @@ try {
             Write-Host "Warning: No checksum file found for local archive. Use -SkipChecksum to bypass verification." -ForegroundColor Yellow
         }
     } else {
-        # Remote download from GitHub Releases
+        if ($SkipChecksum) {
+            throw "Error: -SkipChecksum is strictly prohibited for remote downloads. Checksum verification against official release manifests is mandatory."
+        }
+
+        # Remote download from GitHub Releases (strictly authenticated release tags, never branch HEAD)
+        $cleanV = $Version.TrimStart('v')
+        $ArchiveName = "rustrict-v$cleanV-$Target.zip"
         $zipPath = Join-Path $TempDir $ArchiveName
         $sumsPath = Join-Path $TempDir "SHA256SUMS.txt"
 
-        $rawBase = "https://raw.githubusercontent.com/$Repo/main/dist"
-        $releaseLatestBase = "https://github.com/$Repo/releases/latest/download"
+        $releaseBase = "https://github.com/$Repo/releases/download/v$cleanV"
+        $archiveUrls = @("$releaseBase/$ArchiveName")
+        $sumsUrls = @("$releaseBase/SHA256SUMS.txt")
 
-        $archiveUrls = @(
-            "$releaseLatestBase/$ArchiveName",
-            "$rawBase/$ArchiveName"
-        )
-        if ($Version) {
-            $cleanV = $Version.TrimStart('v')
-            $archiveUrls = @(
-                "https://github.com/$Repo/releases/download/v$cleanV/rustrict-v$cleanV-$Target.zip",
-                "$releaseLatestBase/$ArchiveName",
-                "$rawBase/$ArchiveName"
-            )
-        }
-        $sumsUrls = @(
-            "$releaseLatestBase/SHA256SUMS.txt",
-            "$rawBase/SHA256SUMS.txt"
-        )
-
-        Write-Host "Downloading $ArchiveName..."
+        Write-Host "Downloading $ArchiveName from official release v$cleanV..."
         try {
             Download-FileReliable -Urls $archiveUrls -OutPath $zipPath
         } catch {
@@ -239,8 +229,8 @@ try {
         New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     }
 
-    # Copy binary and runtime dependencies (WinDivert driver files)
-    $filesToInstall = @("rustrict.exe", "WinDivert.dll", "WinDivert64.sys", "LICENSE")
+    # Copy binary and runtime dependencies (WinDivert driver files and legal notices)
+    $filesToInstall = @("rustrict.exe", "WinDivert.dll", "WinDivert64.sys", "LICENSE", "THIRD_PARTY_NOTICES.md")
     foreach ($file in $filesToInstall) {
         $sourceFile = Join-Path $extractStaging $file
         if (Test-Path $sourceFile) {

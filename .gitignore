@@ -4,6 +4,12 @@ target/
 
 # Local application state
 rustrict_state.json
+rustrict_state.*
+
+# Release distribution artifacts
+dist/*.zip
+dist/*.exe
+dist/SHA256SUMS.txt
 
 # IDE and Editor files
 .vscode/
