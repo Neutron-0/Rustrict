@@ -36,7 +36,10 @@ impl EventBus {
         }
     }
 
-    pub fn publish(&self, event: EngineEvent) -> Result<usize, broadcast::error::SendError<EngineEvent>> {
+    pub fn publish(
+        &self,
+        event: EngineEvent,
+    ) -> Result<usize, broadcast::error::SendError<EngineEvent>> {
         self.sender.send(event)
     }
 

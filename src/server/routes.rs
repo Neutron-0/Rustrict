@@ -9,6 +9,7 @@ use serde::Serialize;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
+use crate::gateway::admin::PolicyExecutionEngine;
 use crate::server::event_bus::EventBus;
 use crate::server::ws::ws_handler;
 use crate::types::Host;
@@ -18,6 +19,7 @@ pub struct AppState {
     pub event_bus: EventBus,
     pub hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
     pub auth_token: Option<String>,
+    pub router_engine: Option<Arc<PolicyExecutionEngine>>,
 }
 
 #[derive(Serialize)]
@@ -26,6 +28,7 @@ pub struct StatusResponse {
     pub version: &'static str,
     pub host_count: usize,
     pub event_subscribers: usize,
+    pub router_attached: bool,
 }
 
 pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
@@ -35,31 +38,67 @@ pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusRespon
         version: env!("CARGO_PKG_VERSION"),
         host_count: hosts.len(),
         event_subscribers: state.event_bus.subscriber_count(),
+        router_attached: state.router_engine.is_some(),
     })
+}
+
+fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
+    if let Some(ref expected) = state.auth_token {
+        let auth = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok());
+        match auth {
+            Some(h) if h.starts_with("Bearer ") && h[7..].trim() == expected => Ok(()),
+            _ => Err(StatusCode::UNAUTHORIZED),
+        }
+    } else {
+        Ok(())
+    }
 }
 
 pub async fn get_hosts(
     State(state): State<Arc<AppState>>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<Host>>, StatusCode> {
-    if let Some(ref expected) = state.auth_token {
-        let auth = headers
-            .get(axum::http::header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok());
-        match auth {
-            Some(h) if h.starts_with("Bearer ") && &h[7..].trim() == expected => (),
-            _ => return Err(StatusCode::UNAUTHORIZED),
-        }
-    }
+    verify_bearer_auth(&state, &headers)?;
     let list = state.hosts.read().clone();
     Ok(Json(list))
 }
 
+#[derive(serde::Deserialize, serde::Serialize, Debug, Clone)]
+pub struct AgentTelemetryPayload {
+    pub device_id: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub cpu_usage_pct: f32,
+    #[serde(default)]
+    pub memory_used_bytes: u64,
+    #[serde(default)]
+    pub memory_total_bytes: u64,
+    #[serde(default)]
+    pub uptime_secs: u64,
+}
+
 pub async fn post_agent_telemetry(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<serde_json::Value>,
+    headers: axum::http::HeaderMap,
+    Json(payload): Json<AgentTelemetryPayload>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    let _ = state.event_bus.publish(crate::server::event_bus::EngineEvent::AgentHeartbeat(payload.clone()));
+    verify_bearer_auth(&state, &headers)?;
+    if payload.device_id.len() > 64 || payload.hostname.len() > 128 || payload.os_version.len() > 64
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    if payload.cpu_usage_pct < 0.0 || payload.cpu_usage_pct > 100.0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let val = serde_json::to_value(&payload).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let _ = state
+        .event_bus
+        .publish(crate::server::event_bus::EngineEvent::AgentHeartbeat(val));
     Ok(Json(serde_json::json!({
         "status": "acknowledged",
         "timestamp_unix": std::time::SystemTime::now()
@@ -69,13 +108,123 @@ pub async fn post_agent_telemetry(
     })))
 }
 
+pub async fn get_router_status(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    if let Some(ref engine) = state.router_engine {
+        let inventory = engine.get_inventory();
+        let active_provider = inventory
+            .iter()
+            .find(|i| i.is_active_provider)
+            .map(|i| i.provider_id.clone());
+        Ok(Json(serde_json::json!({
+            "connected": active_provider.is_some(),
+            "active_provider": active_provider,
+            "inventory": inventory,
+        })))
+    } else {
+        Ok(Json(serde_json::json!({
+            "connected": false,
+            "active_provider": null,
+            "inventory": [],
+        })))
+    }
+}
+
+pub async fn get_router_devices(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    if let Some(ref engine) = state.router_engine {
+        match engine.list_devices() {
+            Ok(devices) => Ok(Json(serde_json::json!({
+                "ok": true,
+                "devices": devices,
+            }))),
+            Err(err) => Ok(Json(serde_json::json!({
+                "ok": false,
+                "error": err.to_string(),
+                "devices": [],
+            }))),
+        }
+    } else {
+        Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": "No router engine attached (start rustrict with --server)",
+            "devices": [],
+        })))
+    }
+}
+
+pub async fn get_router_policies(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    if let Some(ref engine) = state.router_engine {
+        let policies = engine.list_unified_policies();
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "policies": policies,
+        })))
+    } else {
+        Ok(Json(serde_json::json!({
+            "ok": false,
+            "policies": [],
+        })))
+    }
+}
+
+pub async fn post_router_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    if let Some(ref engine) = state.router_engine {
+        let report = engine.run_diagnostics();
+        Ok(Json(serde_json::json!({
+            "ok": true,
+            "diagnostics": report,
+        })))
+    } else {
+        Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": "No router engine attached",
+        })))
+    }
+}
+
 pub fn create_app(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(tower_http::cors::AllowOrigin::predicate(
+            |origin: &axum::http::HeaderValue, _| {
+                if let Ok(s) = origin.to_str() {
+                    s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost")
+                } else {
+                    false
+                }
+            },
+        ))
+        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+        ]);
+
     Router::new()
         .route("/api/status", get(get_status))
         .route("/api/hosts", get(get_hosts))
         .route("/api/ws", get(ws_handler))
         .route("/api/events", get(ws_handler))
         .route("/api/agent/telemetry", post(post_agent_telemetry))
-        .layer(CorsLayer::permissive())
+        .route("/api/router/status", get(get_router_status))
+        .route("/api/router/devices", get(get_router_devices))
+        .route("/api/router/policies", get(get_router_policies))
+        .route("/api/router/snapshot", post(post_router_snapshot))
+        .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+        .layer(cors)
         .with_state(state)
 }

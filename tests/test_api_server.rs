@@ -22,6 +22,7 @@ async fn test_rest_status_endpoint_public() {
         event_bus: bus,
         hosts,
         auth_token: Some("secret123".into()),
+        router_engine: None,
     });
 
     let app = create_app(state);
@@ -45,6 +46,7 @@ async fn test_rest_hosts_endpoint_requires_auth() {
         event_bus: bus,
         hosts,
         auth_token: Some("secret123".into()),
+        router_engine: None,
     });
 
     let app = create_app(state);
@@ -62,7 +64,12 @@ async fn test_rest_hosts_endpoint_requires_auth() {
     assert_eq!(resp.status(), 401);
 
     // 2. Correct bearer token -> 200 OK
-    let resp = client.get(&url).bearer_auth("secret123").send().await.unwrap();
+    let resp = client
+        .get(&url)
+        .bearer_auth("secret123")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
 }
 
@@ -75,6 +82,7 @@ async fn test_agent_telemetry_post_endpoint() {
         event_bus: bus,
         hosts,
         auth_token: None,
+        router_engine: None,
     });
 
     let app = create_app(state);
@@ -97,7 +105,12 @@ async fn test_agent_telemetry_post_endpoint() {
         "uptime_secs": 1800
     });
 
-    let resp = client.post(&url).json(&telemetry_payload).send().await.unwrap();
+    let resp = client
+        .post(&url)
+        .json(&telemetry_payload)
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), 200);
 
     // Verify event bus received AgentHeartbeat
@@ -110,3 +123,167 @@ async fn test_agent_telemetry_post_endpoint() {
     }
 }
 
+#[tokio::test]
+async fn test_agent_telemetry_requires_auth_when_configured() {
+    let bus = EventBus::new(10);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState {
+        event_bus: bus,
+        hosts,
+        auth_token: Some("agent-secret".into()),
+        router_engine: None,
+    });
+
+    let app = create_app(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("http://{}/api/agent/telemetry", addr);
+    let client = reqwest::Client::new();
+    let payload = serde_json::json!({"device_id": "node-1"});
+
+    let unauth = client.post(&url).json(&payload).send().await.unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    let auth = client
+        .post(&url)
+        .bearer_auth("agent-secret")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auth.status(), 200);
+}
+
+#[tokio::test]
+async fn test_router_rest_endpoints_return_real_engine_state() {
+    use rustrict::gateway::admin::{PolicyExecutionEngine, RouterRegistry};
+    use std::net::Ipv4Addr;
+
+    let registry = Arc::new(RouterRegistry::new(Ipv4Addr::new(192, 168, 1, 1)));
+    let engine = Arc::new(PolicyExecutionEngine::new(registry));
+
+    let bus = EventBus::new(10);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState {
+        event_bus: bus,
+        hosts,
+        auth_token: None,
+        router_engine: Some(engine),
+    });
+
+    let app = create_app(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let status_json: serde_json::Value = client
+        .get(format!("http://{}/api/router/status", addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(status_json["inventory"].is_array());
+
+    let snap_json: serde_json::Value = client
+        .post(format!("http://{}/api/router/snapshot", addr))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snap_json["ok"], true);
+}
+
+#[tokio::test]
+async fn test_api_body_limit_enforced() {
+    let bus = EventBus::new(10);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState {
+        event_bus: bus,
+        hosts,
+        auth_token: None,
+        router_engine: None,
+    });
+
+    let app = create_app(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("http://{}/api/agent/telemetry", addr);
+    let client = reqwest::Client::new();
+    let large_body = vec![b'A'; 70 * 1024]; // 70 KiB > 64 KiB limit
+
+    let resp = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .body(large_body)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 413);
+}
+
+#[tokio::test]
+async fn test_ws_origin_and_auth_validation() {
+    let bus = EventBus::new(10);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState {
+        event_bus: bus,
+        hosts,
+        auth_token: Some("ws-secret-key".into()),
+        router_engine: None,
+    });
+
+    let app = create_app(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let url = format!("http://{}/api/ws", addr);
+    let client = reqwest::Client::new();
+
+    // 1. Hostile cross-site origin -> 403 Forbidden
+    let resp = client
+        .get(&url)
+        .header("Origin", "http://evil-attacker-site.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    // 2. Valid local origin without token -> 401 Unauthorized
+    let resp = client
+        .get(&url)
+        .header("Origin", "http://127.0.0.1:3000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    // 3. Valid local origin with query token -> Accepted (not 401/403, standard HTTP upgrade response)
+    let authed_url = format!("http://{}/api/ws?token=ws-secret-key", addr);
+    let resp = client
+        .get(&authed_url)
+        .header("Origin", "http://127.0.0.1:3000")
+        .send()
+        .await
+        .unwrap();
+    // HTTP client without WS handshake upgrade headers gets 400 Bad Request or 426 Upgrade Required from Axum, NOT 401 or 403!
+    assert!(resp.status() != 401 && resp.status() != 403);
+}

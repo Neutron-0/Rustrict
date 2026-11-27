@@ -10,11 +10,12 @@ use std::sync::Arc;
 /// Runs the Axum REST & WebSocket server asynchronously until termination.
 pub async fn run_server(port: u16, state: Arc<AppState>) -> Result<(), std::io::Error> {
     let app = create_app(state);
-    let bind_addr = format!("0.0.0.0:{}", port);
+    let bind_addr = format!("127.0.0.1:{}", port);
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
+    let local_addr = listener.local_addr()?;
     println!(
-        "[SERVER] Rustrict API listening on http://127.0.0.1:{} (WebSocket /api/events & /api/ws)",
-        port
+        "[SERVER] Rustrict API listening on http://{} (WebSocket /api/events & /api/ws)",
+        local_addr
     );
     axum::serve(listener, app).await
 }
@@ -27,4 +28,3 @@ pub fn spawn_server_background(port: u16, state: Arc<AppState>) -> tokio::task::
         }
     })
 }
-
