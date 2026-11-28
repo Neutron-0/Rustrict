@@ -242,6 +242,16 @@ pub fn export_sarif(findings: &[AuditFinding]) -> Result<String, serde_json::Err
                 },
                 "locations": [
                     {
+                        "physicalLocation": {
+                            "artifactLocation": {
+                                "uri": format!("network://{}/{}", f.target_ip, f.port.map(|p| p.to_string()).unwrap_or_else(|| "device".to_string())),
+                                "uriBaseId": "%SRCROOT%"
+                            },
+                            "region": {
+                                "startLine": 1,
+                                "startColumn": 1
+                            }
+                        },
                         "logicalLocations": [
                             {
                                 "name": target_endpoint,

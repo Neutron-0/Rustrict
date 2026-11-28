@@ -46,15 +46,28 @@ impl BandwidthMeter {
     }
 
     pub fn record_packet(&self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, len: u64) {
-        let map = self.stats.read();
-        if let Some(src_stats) = map.get(&src_ip) {
-            src_stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
-            src_stats.total_bytes_sent.fetch_add(len, Ordering::Relaxed);
+        {
+            let map = self.stats.read();
+            if let (Some(src_stats), Some(dst_stats)) = (map.get(&src_ip), map.get(&dst_ip)) {
+                src_stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
+                src_stats.total_bytes_sent.fetch_add(len, Ordering::Relaxed);
+                dst_stats.bytes_recv.fetch_add(len, Ordering::Relaxed);
+                dst_stats.total_bytes_recv.fetch_add(len, Ordering::Relaxed);
+                return;
+            }
         }
-        if let Some(dst_stats) = map.get(&dst_ip) {
-            dst_stats.bytes_recv.fetch_add(len, Ordering::Relaxed);
-            dst_stats.total_bytes_recv.fetch_add(len, Ordering::Relaxed);
-        }
+        let mut map = self.stats.write();
+        let src_stats = map
+            .entry(src_ip)
+            .or_insert_with(|| Arc::new(HostTrafficStats::default()));
+        src_stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
+        src_stats.total_bytes_sent.fetch_add(len, Ordering::Relaxed);
+
+        let dst_stats = map
+            .entry(dst_ip)
+            .or_insert_with(|| Arc::new(HostTrafficStats::default()));
+        dst_stats.bytes_recv.fetch_add(len, Ordering::Relaxed);
+        dst_stats.total_bytes_recv.fetch_add(len, Ordering::Relaxed);
     }
 
     pub fn sample_rates(&self) -> HashMap<Ipv4Addr, (BitRate, BitRate, ByteValue, ByteValue)> {

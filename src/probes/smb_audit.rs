@@ -4,6 +4,26 @@ use std::time::Duration;
 
 use crate::core::assessment::{AuditFinding, AuditSeverity};
 
+/// Reads a complete NetBIOS-framed SMB message via exact multi-read loop.
+fn read_netbios_smb_message(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header)?;
+    let length =
+        (((header[1] as usize) & 0x01) << 16) | ((header[2] as usize) << 8) | (header[3] as usize);
+    if length > 65536 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "NetBIOS length exceeds maximum SMB buffer",
+        ));
+    }
+    let mut payload = vec![0u8; length];
+    stream.read_exact(&mut payload)?;
+    let mut full_msg = Vec::with_capacity(4 + length);
+    full_msg.extend_from_slice(&header);
+    full_msg.extend_from_slice(&payload);
+    Ok(full_msg)
+}
+
 /// Audits SMB configuration, signing posture, and SMBv1 exposure on TCP 445
 pub fn audit_smb_posture(ip: Ipv4Addr) -> Vec<AuditFinding> {
     let mut findings = Vec::new();
@@ -16,8 +36,8 @@ pub fn audit_smb_posture(ip: Ipv4Addr) -> Vec<AuditFinding> {
 
         let smb2_negotiate = craft_smb2_negotiate();
         if stream.write_all(&smb2_negotiate).is_ok() {
-            let mut buf = vec![0u8; 1024];
-            if let Ok(n) = stream.read(&mut buf) {
+            if let Ok(buf) = read_netbios_smb_message(&mut stream) {
+                let n = buf.len();
                 // Check NetBIOS Header (4 bytes) + SMB2 Header (64 bytes)
                 // SMB2 Magic: 0xFE, 'S', 'M', 'B' at offset 4
                 if n >= 68 && &buf[4..8] == b"\xfeSMB" {
@@ -88,8 +108,8 @@ pub fn audit_smb_posture(ip: Ipv4Addr) -> Vec<AuditFinding> {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(1200)));
         let smb1_negotiate = craft_smb1_negotiate();
         if stream.write_all(&smb1_negotiate).is_ok() {
-            let mut buf = vec![0u8; 512];
-            if let Ok(n) = stream.read(&mut buf) {
+            if let Ok(buf) = read_netbios_smb_message(&mut stream) {
+                let n = buf.len();
                 // SMB1 Magic: 0xFF, 'S', 'M', 'B' at offset 4
                 if n >= 36 && &buf[4..8] == b"\xffSMB" {
                     findings.push(AuditFinding::new(

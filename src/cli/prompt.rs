@@ -43,6 +43,7 @@ pub struct RustrictCli {
     policy_engine: Arc<PolicyExecutionEngine>,
     simulated_inputs: Vec<String>,
     pub is_router_lab: bool,
+    pub auto_confirm: bool,
     server_hosts: Option<Arc<parking_lot::RwLock<Vec<Host>>>>,
     event_bus: Option<crate::server::EventBus>,
     arp_pin_active: bool,
@@ -138,7 +139,10 @@ impl RustrictCli {
 
                 fn activate(&mut self, host: &Host, dir: Direction) -> Result<(), String> {
                     self.spoofer.add(host.clone())?;
-                    self.limiter.block(host.ip, dir);
+                    if let Err(e) = self.limiter.block(host.ip, dir) {
+                        self.spoofer.remove(&host.ip);
+                        return Err(e);
+                    }
                     Ok(())
                 }
             }
@@ -265,6 +269,7 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: false,
+            auto_confirm: false,
             server_hosts: None,
             event_bus: None,
             arp_pin_active: false,
@@ -379,6 +384,7 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: true,
+            auto_confirm: false,
             server_hosts: None,
             event_bus: None,
             arp_pin_active: false,
@@ -481,6 +487,7 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: true,
+            auto_confirm: false,
             server_hosts: None,
             event_bus: None,
             arp_pin_active: false,
@@ -560,6 +567,7 @@ impl RustrictCli {
             policy_engine,
             simulated_inputs: Vec::new(),
             is_router_lab: false,
+            auto_confirm: true,
             server_hosts: None,
             event_bus: None,
             arp_pin_active: false,
@@ -599,11 +607,17 @@ impl RustrictCli {
     pub fn read_confirmation_input(&mut self) -> io::Result<String> {
         if !self.simulated_inputs.is_empty() {
             Ok(self.simulated_inputs.remove(0))
+        } else if self.auto_confirm {
+            Ok("yes".to_string())
         } else {
             let mut input = String::new();
             io::stdin().read_line(&mut input)?;
             Ok(input)
         }
+    }
+
+    pub fn set_auto_confirm(&mut self, auto: bool) {
+        self.auto_confirm = auto;
     }
 
     pub fn router_registry(&self) -> &Arc<RouterRegistry> {
@@ -1190,6 +1204,25 @@ impl RustrictCli {
             return;
         }
 
+        // Confirmation for multi-target or network-wide rate-limiting
+        let auto_confirm = args
+            .iter()
+            .any(|&a| a == "-y" || a == "--yes" || a == "--force");
+        if (is_all_selection || target_hosts.len() > 1) && !auto_confirm {
+            println!(
+                "{} Confirm rate-limiting {} target host(s) to {} ({})? [yes/N]: ",
+                "[CONFIRMATION REQUIRED]".bright_red().bold(),
+                target_hosts.len(),
+                rate,
+                dir.pretty()
+            );
+            let confirm = self.read_confirmation_input().unwrap_or_default();
+            if !matches!(confirm.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+                println!("{} Operation aborted by user.", "[INFO]".cyan().bold());
+                return;
+            }
+        }
+
         // 4. Fail-closed forwarding check: Abort operation if forwarding cannot be enabled
         if let Err(e) = crate::platform::ensure_scoped_forwarding_enabled(&self.iface.name) {
             println!(
@@ -1210,8 +1243,15 @@ impl RustrictCli {
         for host in &target_hosts {
             match self.spoofer.add(host.clone()) {
                 Ok(()) => {
-                    self.limiter.limit(host.ip, dir, rate);
-                    activated.push(host.clone());
+                    if let Err(e) = self.limiter.limit(host.ip, dir, rate) {
+                        self.spoofer.remove(&host.ip);
+                        failures.push((host.ip, e));
+                        if !is_all_selection {
+                            break;
+                        }
+                    } else {
+                        activated.push(host.clone());
+                    }
                 }
                 Err(err) => {
                     failures.push((host.ip, err));
@@ -1375,6 +1415,24 @@ impl RustrictCli {
             return;
         }
 
+        // Confirmation for multi-target or network-wide blocking
+        let auto_confirm = args
+            .iter()
+            .any(|&a| a == "-y" || a == "--yes" || a == "--force");
+        if (is_all_selection || target_hosts.len() > 1) && !auto_confirm {
+            println!(
+                "{} Confirm blocking {} target host(s) ({})? [yes/N]: ",
+                "[CONFIRMATION REQUIRED]".bright_red().bold(),
+                target_hosts.len(),
+                dir.pretty()
+            );
+            let confirm = self.read_confirmation_input().unwrap_or_default();
+            if !matches!(confirm.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+                println!("{} Operation aborted by user.", "[INFO]".cyan().bold());
+                return;
+            }
+        }
+
         // 4. Fail-closed forwarding check: Only required in MITM mode where traffic routes through host
         let is_mitm = self.spoofer.mode() == crate::spoofer::SpooferMode::Mitm;
         if is_mitm {
@@ -1398,10 +1456,20 @@ impl RustrictCli {
         for host in &target_hosts {
             match self.spoofer.add(host.clone()) {
                 Ok(()) => {
+                    let mut divert_failed = false;
                     if is_mitm {
-                        self.limiter.block(host.ip, dir);
+                        if let Err(e) = self.limiter.block(host.ip, dir) {
+                            self.spoofer.remove(&host.ip);
+                            failures.push((host.ip, e));
+                            divert_failed = true;
+                            if !is_all_selection {
+                                break;
+                            }
+                        }
                     }
-                    activated.push(host.clone());
+                    if !divert_failed {
+                        activated.push(host.clone());
+                    }
                 }
                 Err(err) => {
                     failures.push((host.ip, err));
@@ -1709,10 +1777,24 @@ impl RustrictCli {
                                 .is_ok()
                         {
                             if self.spoofer.add(existing.clone()).is_ok() {
+                                let mut ok = true;
                                 if is_mitm {
-                                    self.limiter.block(existing.ip, dir);
+                                    if let Err(e) = self.limiter.block(existing.ip, dir) {
+                                        eprintln!(
+                                            "{} Failed to activate kernel divert block for {}: {}",
+                                            "[WARN]".yellow().bold(),
+                                            existing.ip,
+                                            e
+                                        );
+                                        self.spoofer.remove(&existing.ip);
+                                        ok = false;
+                                    }
                                 }
-                                existing.status = HostStatus::Blocked(dir);
+                                if ok {
+                                    existing.status = HostStatus::Blocked(dir);
+                                } else {
+                                    existing.status = HostStatus::PersistedInactive(dir);
+                                }
                             } else {
                                 existing.status = HostStatus::PersistedInactive(dir);
                             }
@@ -2390,6 +2472,28 @@ impl RustrictCli {
             return;
         }
 
+        // Confirmation for 100% packet loss simulation or multi-target simulation
+        let auto_confirm = args
+            .iter()
+            .any(|&a| a == "-y" || a == "--yes" || a == "--force");
+        if (drop_pct == 100 || args[0].eq_ignore_ascii_case("all") || target_hosts.len() > 1)
+            && !auto_confirm
+        {
+            println!(
+                "{} Confirm applying fault simulation (drop={}%, delay={}ms, jitter={}ms) to {} target host(s)? [yes/N]: ",
+                "[CONFIRMATION REQUIRED]".bright_red().bold(),
+                drop_pct,
+                delay_ms,
+                jitter_ms,
+                target_hosts.len()
+            );
+            let confirm = self.read_confirmation_input().unwrap_or_default();
+            if !matches!(confirm.trim().to_ascii_lowercase().as_str(), "yes" | "y") {
+                println!("{} Operation aborted by user.", "[INFO]".cyan().bold());
+                return;
+            }
+        }
+
         // 4. Fail-closed forwarding check: Abort operation if forwarding cannot be enabled
         if let Err(e) = crate::platform::ensure_scoped_forwarding_enabled(&self.iface.name) {
             println!(
@@ -2665,7 +2769,14 @@ impl RustrictCli {
                 // Activate WinDivert kernel drop for any currently blocked hosts
                 for h in &self.hosts {
                     if let HostStatus::Blocked(dir) = h.status {
-                        self.limiter.block(h.ip, dir);
+                        if let Err(e) = self.limiter.block(h.ip, dir) {
+                            eprintln!(
+                                "{} Failed to reactivate WinDivert block for {}: {}",
+                                "[WARN]".yellow().bold(),
+                                h.ip,
+                                e
+                            );
+                        }
                     }
                 }
                 println!(
@@ -2890,18 +3001,15 @@ impl RustrictCli {
                 };
                 println!(
                     "  {:<24} {:<10} {:<24} {}",
-                    "Live Test",
-                    "HIGH".red().bold(),
+                    "Local Test",
+                    "HIGH".yellow().bold(),
                     "DnsAnomalyEngine",
                     summary
                 );
-                if let Some(ref bus) = self.event_bus {
-                    let _ = bus.publish(crate::server::EngineEvent::SystemAlert {
-                        severity: "high".into(),
-                        title: "DNS Tunneling / High-Entropy Domain".into(),
-                        details: summary,
-                    });
-                }
+                println!(
+                    "  {} Local algorithmic test verified successfully (test event not broadcast to production event bus).",
+                    "[TEST]".cyan().bold()
+                );
             }
         }
     }

@@ -121,9 +121,14 @@ impl SubnetScanner {
             return Vec::new();
         }
 
-        // Bound automatic subnet scan to at most /16 (65,534 hosts) to prevent memory exhaustion and network DOS
-        let max_hosts = 65534u32;
-        let bounded_last = if last_ip.saturating_sub(first_ip) >= max_hosts {
+        // Bound automatic subnet scan to at most 4,096 hosts to prevent memory exhaustion and network broadcast storms
+        let total_hosts = last_ip.saturating_sub(first_ip).saturating_add(1);
+        let max_hosts = 4096u32;
+        let bounded_last = if total_hosts > max_hosts {
+            eprintln!(
+                "[INFO] Large subnet detected (/{} prefix, {} potential hosts). Clamping automatic scan to {} hosts to prevent broadcast storms.",
+                prefix_len, total_hosts, max_hosts
+            );
             first_ip.saturating_add(max_hosts).saturating_sub(1)
         } else {
             last_ip
@@ -248,8 +253,8 @@ impl SubnetScanner {
         }
         discovered_count.store(host_map.len(), Ordering::SeqCst);
 
-        // 2. High-concurrency parallel ARP probe for all IPs in range
-        let num_threads = 256.min(total.max(16));
+        // 2. Controlled concurrency parallel ARP probe for all IPs in range
+        let num_threads = 64.min(total.max(8));
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .build()

@@ -58,51 +58,62 @@ pub fn audit_tls_posture(ip: Ipv4Addr, port: u16) -> Vec<AuditFinding> {
         }
     }
 
-    // 2. Probe Legacy Deprecated TLS (TLS 1.0 ClientHello)
-    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
-        let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
-        let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+    // 2. Probe Legacy Deprecated Protocols via Discrete Targeted Handshakes
+    for &(major, minor, rule_id, title, sev, desc, rec) in &[
+        (
+            0x03,
+            0x00,
+            "SEC-TLS-SSL3",
+            "SSL 3.0 Deprecated Protocol Supported",
+            AuditSeverity::Critical,
+            "The server accepted legacy SSL 3.0, vulnerable to POODLE and known cryptographic breaks.",
+            "Disable SSL 3.0 in server configurations. Enforce TLS 1.2 or TLS 1.3.",
+        ),
+        (
+            0x03,
+            0x01,
+            "SEC-TLS-1.0",
+            "TLS 1.0 Deprecated Protocol Supported",
+            AuditSeverity::High,
+            "The server accepted deprecated TLS 1.0, which lacks modern AEAD cipher suites and is prohibited by PCI-DSS.",
+            "Disable TLS 1.0 and require TLS 1.2 or TLS 1.3.",
+        ),
+        (
+            0x03,
+            0x02,
+            "SEC-TLS-1.1",
+            "TLS 1.1 Deprecated Protocol Supported",
+            AuditSeverity::Medium,
+            "The server accepted deprecated TLS 1.1.",
+            "Migrate to TLS 1.2 or TLS 1.3.",
+        ),
+    ] {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
 
-        let legacy_hello = craft_tls_client_hello(0x03, 0x01, "");
-        if stream.write_all(&legacy_hello).is_ok() {
-            if let Some(buf) = read_full_tls_record(&mut stream, Duration::from_millis(1500)) {
-                if buf.len() >= 11 && buf[0] == 22 && buf.len() > 5 && buf[5] == 2 {
-                    let (server_version, _) = parse_server_hello(&buf);
-                    match server_version {
-                        0x0300 => {
+            let probe_hello = craft_tls_client_hello(major, minor, &host_str);
+            if stream.write_all(&probe_hello).is_ok() {
+                if let Some(buf) = read_full_tls_record(&mut stream, Duration::from_millis(1500)) {
+                    if buf.len() >= 11 && buf[0] == 22 && buf.len() > 5 && buf[5] == 2 {
+                        let (server_version, _) = parse_server_hello(&buf);
+                        let matched = match (major, minor) {
+                            (3, 0) => server_version == 0x0300,
+                            (3, 1) => server_version == 0x0301,
+                            (3, 2) => server_version == 0x0302,
+                            _ => false,
+                        };
+                        if matched {
                             findings.push(AuditFinding::new(
-                                "SEC-TLS-SSL3",
-                                "SSL 3.0 Deprecated Protocol Negotiated",
+                                rule_id,
+                                title,
                                 ip,
                                 Some(port),
-                                AuditSeverity::Critical,
-                                "The server negotiated legacy SSL 3.0, vulnerable to POODLE and known cryptographic breaks.",
-                                "Disable SSL 3.0 in server configurations. Enforce TLS 1.2 or TLS 1.3.",
+                                sev,
+                                desc,
+                                rec,
                             ));
                         }
-                        0x0301 => {
-                            findings.push(AuditFinding::new(
-                                "SEC-TLS-1.0",
-                                "TLS 1.0 Deprecated Protocol Negotiated",
-                                ip,
-                                Some(port),
-                                AuditSeverity::High,
-                                "The server negotiated deprecated TLS 1.0, which lacks modern AEAD cipher suites and is prohibited by PCI-DSS.",
-                                "Disable TLS 1.0 and require TLS 1.2 or TLS 1.3.",
-                            ));
-                        }
-                        0x0302 => {
-                            findings.push(AuditFinding::new(
-                                "SEC-TLS-1.1",
-                                "TLS 1.1 Deprecated Protocol Negotiated",
-                                ip,
-                                Some(port),
-                                AuditSeverity::Medium,
-                                "The server negotiated deprecated TLS 1.1.",
-                                "Migrate to TLS 1.2 or TLS 1.3.",
-                            ));
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -249,8 +260,16 @@ pub fn craft_tls_client_hello(major: u8, minor: u8, host: &str) -> Vec<u8> {
     let body_start = packet.len();
     // Client Version
     packet.extend_from_slice(&[major, minor]);
-    // Random (32 bytes)
-    packet.extend_from_slice(&[0x42; 32]);
+    // Random (32 bytes) populated using CSPRNG + Unix timestamp
+    let mut random_bytes = [0u8; 32];
+    let _ = getrandom::getrandom(&mut random_bytes);
+    let now_secs = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as u32)
+        .to_be_bytes();
+    random_bytes[0..4].copy_from_slice(&now_secs);
+    packet.extend_from_slice(&random_bytes);
     // Session ID Length (0)
     packet.push(0);
 
@@ -279,25 +298,25 @@ pub fn craft_tls_client_hello(major: u8, minor: u8, host: &str) -> Vec<u8> {
     packet.push(1);
     packet.push(0);
 
-    // Extensions for modern ClientHello (TLS 1.2 / TLS 1.3)
+    // Extensions for ClientHello
+    let mut extensions = Vec::new();
+
+    // 1. SNI Extension (0x0000) for virtual hosting
+    if !host.is_empty() {
+        let mut sni_data = Vec::new();
+        let host_bytes = host.as_bytes();
+        let list_len = (host_bytes.len() + 3) as u16;
+        sni_data.extend_from_slice(&list_len.to_be_bytes());
+        sni_data.push(0); // NameType: host_name
+        sni_data.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+        sni_data.extend_from_slice(host_bytes);
+
+        extensions.extend_from_slice(&0x0000u16.to_be_bytes());
+        extensions.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
+        extensions.extend_from_slice(&sni_data);
+    }
+
     if major == 3 && minor >= 3 {
-        let mut extensions = Vec::new();
-
-        // 1. SNI Extension (0x0000)
-        if !host.is_empty() {
-            let mut sni_data = Vec::new();
-            let host_bytes = host.as_bytes();
-            let list_len = (host_bytes.len() + 3) as u16;
-            sni_data.extend_from_slice(&list_len.to_be_bytes());
-            sni_data.push(0); // NameType: host_name
-            sni_data.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
-            sni_data.extend_from_slice(host_bytes);
-
-            extensions.extend_from_slice(&0x0000u16.to_be_bytes());
-            extensions.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
-            extensions.extend_from_slice(&sni_data);
-        }
-
         // 2. Supported Versions extension (0x002b)
         let versions: &[u16] = &[0x0304, 0x0303];
         let mut ver_data = Vec::new();

@@ -246,6 +246,12 @@ impl BitRate {
             .checked_mul(multiplier)
             .ok_or_else(|| "Bitrate value overflows u64".to_string())?;
 
+        if value == 0 {
+            return Err(
+                "Bitrate cannot be 0 bps (use 'block' to cut off traffic entirely)".to_string(),
+            );
+        }
+
         Ok(BitRate(value))
     }
 }

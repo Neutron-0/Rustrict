@@ -113,16 +113,41 @@ mod win_sysinfo {
     }
 }
 
+fn get_or_create_stable_device_id() -> String {
+    let id_path = if cfg!(windows) {
+        let prog_data = std::env::var("ProgramData").unwrap_or_else(|_| "C:\\ProgramData".into());
+        std::path::PathBuf::from(prog_data)
+            .join("Rustrict")
+            .join("agent_id")
+    } else {
+        std::path::PathBuf::from("/etc/rustrict/agent_id")
+    };
+
+    if let Ok(id) = std::fs::read_to_string(&id_path) {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+
+    let seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let new_id = format!("node-{:032x}", seed);
+    if let Some(parent) = id_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(&id_path, &new_id);
+    new_id
+}
+
 impl TelemetryCollector {
     pub fn new(config: AgentConfig) -> Self {
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "managed-node".into());
-        let seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos() as u64;
-        let device_id = format!("node-{:016x}", seed);
+        let device_id = get_or_create_stable_device_id();
 
         #[allow(unused_mut)]
         let mut initial_cpu = CpuSample::default();
