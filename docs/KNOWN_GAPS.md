@@ -9,10 +9,10 @@ This document tracks all findings identified during the 2026-11-27 independent c
 | **S1-1** | S1 | API | Server binds to `0.0.0.0` with no auth and permissive CORS | **Remediated** | Bound strictly to loopback (`127.0.0.1`), CORS restricted to loopback origins, mandatory bearer auth. |
 | **S1-2** | S1 | API | Unauthenticated telemetry endpoint accepts arbitrary JSON without size limits | **Remediated** | Typed `AgentTelemetryPayload` with `DefaultBodyLimit::max(64 * 1024)` and bearer auth. |
 | **S1-3** | S1 | API | REST/WS hosts list not wired to CLI engine | **Remediated** | Attached shared `hosts_state` and `EventBus` bridge between interactive REPL and API server. |
-| **S1-4** | S1 | Agent | Agent leaks token prefix as device_id and hardcodes metrics | **Remediated** | Device ID generated from 128-bit CSPRNG entropy; HTTPS enforced outside localhost. |
+| **S1-4** | S1 | Agent | Agent leaks token prefix as device_id and hardcodes metrics | **Remediated** | Device ID generated from 16-byte CSPRNG random hex string; telemetry schema uses real metrics; HTTPS enforced outside localhost. |
 | **S1-5** | S1 | Agent | Default dev token in agent; server ignores bearer auth | **Remediated** | Removed default dev token; required `RUSTRICT_ENROLLMENT_TOKEN`; server validates bearer header. |
 | **S1-6** | S1 | Honesty | `resilience on` prints unverified success | **Remediated** | Removed dispatch-only unverified claims from CLI commands. |
-| **S1-7** | S1 | Honesty | `tunnel` claims full tunnel with static key and no TUN adapter | **Remediated** | Removed fabricated `tunnel` command and `--tunnel-relay` CLI flag in accordance with ADR D1. |
+| **S1-7** | S1 | Honesty | `tunnel` claims full tunnel with static key and no TUN adapter | **Remediated** | Removed fabricated `tunnel` command and deleted `--tunnel-relay` CLI flag in accordance with ADR D1; full tunnel server deferred. |
 | **S1-8** | S1 | Honesty | `alerts` shows synthetic status row | **Remediated** | Removed hardcoded sensory alert rows. |
 | **S1-9** | S1 | Honesty | `flows` shows synthetic flows | **Remediated** | Removed synthetic flows, displays genuine `FlowTracker` active state. |
 | **S1-10** | S1 | Honesty | `attack-graph` displays hardcoded self->gateway edge | **Remediated** | Requires real scanned device inventory, no synthetic fake edges. |
@@ -24,7 +24,7 @@ This document tracks all findings identified during the 2026-11-27 independent c
 | **S1-16** | S1 | Redaction | Evidence bundle redaction fails open on invalid JSON | **Remediated** | `build_evidence_bundle` fails closed with `Err(SecurityViolation)` on serialization/sanitization failure. |
 | **S1-17** | S1 | Injection | curl config files escape only `"` allowing directive injection via newlines/backslashes | **Remediated** | Implemented `escape_curl_config_value` rejecting control chars and newlines; bodies passed via `AutoCleanFile`. |
 | **S1-18** | S1 | Transport | Inconsistent transport security across router providers | **Remediated** | Central `validate_endpoint_security` requiring HTTPS across all router providers. |
-| **S1-19** | S1 | Lockout | Network-wide router policies bypass central lockout check | **Remediated** | `apply_policy` verifies `management_plane_safe` for network-wide scope; returns LockoutPrevented error when unsafe. |
+| **S1-19** | S1 | Lockout | Network-wide router policies bypass central lockout check | **Partial** | Central policy engine checks `management_plane_safe` for network-wide scope; hardware providers structure rules to preserve router IP/management ports. |
 | **S1-20** | S1 | Identity | Persistent blocks re-armed without re-resolving MAC | **Remediated** | Wired `probe_ip` prior to restoring persistent blocks; skips stale IP/MAC mismatches. |
 | **S2-1** | S2 | Crypto | Snapshot fingerprint uses `DefaultHasher` instead of SHA-256 | **Remediated** | Replaced `DefaultHasher` with authentic SHA-256 (`sha2` crate). |
 | **S2-2** | S2 | Shaping | Delay simulation caps sleep at 50 ms and reorders packets | **Remediated** | Delay worker sleeps until `pkt.send_at` without 50ms early-exit cutoff. |

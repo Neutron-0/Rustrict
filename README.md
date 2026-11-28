@@ -913,7 +913,7 @@ cd rustrict
 # Build optimized release binary
 cargo build --release
 
-# Run the automated test suite (400+ tests across 31 binaries)
+# Run the automated test suite (400+ tests across workspace test binaries)
 cargo test
 
 # Launch in Standard Mode (Administrator terminal required)

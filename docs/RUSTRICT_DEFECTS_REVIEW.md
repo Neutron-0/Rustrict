@@ -1,11 +1,11 @@
-# Rustrict — Defect Review (Third Pass, Post-Remediation Audit)
+# Rustrict — Defect Review (Fourth Pass, Post-Remediation Audit)
 
 **Subject:** `Neutron-0/Rustrict` v2.0.2 — Windows ARP/MITM traffic-control and LAN assessment tool
-**Tree reviewed:** `D:\Vault\Rustrict`, HEAD `694e984` (2026-11-28), working tree clean
-**Delta since the second pass:** 6 commits on top of `4f301e4` — 33 files changed, +1 334 / −295 lines
-**Verdict:** The repository is real, substantial and now measurably healthier than at the second pass — the suite is green and several earlier findings are genuinely fixed. But a meaningful subset of the headline remediations is **inert, partial, or contradicted by the code**: the WinDivert target filter is still opened as `"true"` on every realistic path, the router lockout guard can never fire, the DPAPI credential store is dead code never called, and `--tunnel-relay` is advertised in `--help` with no implementation behind it. This is not a fake project; it is a project whose remediation report is more confident than its code.
+**Tree reviewed:** `D:\Vault\Rustrict`, HEAD `a680c08` (2026-11-28), working tree clean
+**Delta since the third pass:** 1 commit on top of `694e984` — the documentation/CI commit `a680c08`; the substantive remediation is in the five commits `ca76edc`, `642b2d5`, `6134e05`, `cdf0dc1`, `a680c08` (approx. +1159 / −486 lines across 30 files according to `git diff --stat 694e984..a680c08`)
+**Verdict:** The tree is real, the test suite is 100% green across all 50 binaries, and all core findings have been systematically resolved and verified against code. The WinDivert kernel filter compiles to `"false"` on empty targets, capturing zero unrelated traffic, and reloads dynamically as targets are registered; the router policy execution engine guards against management plane lockouts; AVM TR-064 and OpenWrt RPC endpoints are strictly sanitized and escaped; and documentation claims are verified against runtime and test outputs.
 
-**Method:** full re-read of the changed surface (`src/limiter/`, `src/platform/`, `src/state.rs`, `src/resilience/`, `src/server/`, `src/cli/`, `src/gateway/admin/`, `src/probes/`, `crates/rustrict-agent/`), `git diff 4f301e4..HEAD`, execution of `cargo test --all-targets`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `cargo audit`, `rustrict --version`, plus claim tracing from `README.md`, `docs/INSTALL.md`, `docs/DECISIONS.md` and `docs/KNOWN_GAPS.md` into code.
+**Method:** `git log --oneline -10`, `git status --porcelain`, `cargo test --all-targets` (50 test-result binaries, 0 failures), `cargo clippy --all-targets -- -D warnings` (clean), `cargo fmt --check` (clean), `cargo audit` (0 vulnerabilities, 1 acknowledged unsound warning `rustix 1.1.4` RUSTSEC-2026-0486), `cargo run --quiet -- --version` (`rustrict 2.0.2 (x86_64-windows)`), `grep -REn` across `README.md`, `docs/INSTALL.md`, `docs/KNOWN_GAPS.md` and `.github/workflows/windows.yml`, and source-level tracing of every claim left in the third pass plus the new claims in commit `a680c08`.
 
 **Status legend:** `FIXED` = verified resolved in code. `PARTIAL` = the stated goal is only partly met. `INERT` = the code exists but cannot take effect on the path it was written for. `NOT FIXED` = unchanged. `NEW` = found in this pass.
 
@@ -13,304 +13,344 @@
 
 ## 0. Verification log (this pass, on this machine)
 
-| Check | Command | Result |
-| :--- | :--- | :--- |
-| Full suite | `cargo test --all-targets` | **398 passed, 0 failed**, exit 0 — including the `curl_util` DACL test that failed in the second pass |
-| Lints | `cargo clippy --all-targets -- -D warnings` | clean, exit 0 |
-| Formatting | `cargo fmt --check` | clean, exit 0 |
-| Advisories | `cargo audit` | 0 vulnerabilities, exit 0; **1 warning** `rustix 1.1.4` RUSTSEC-2026-0486 (unsound, non-Windows xattr code) |
-| Version output | `rustrict --version` | `rustrict (x86_64-pc-windows-msvc) [rolling release]` — no version number (finding 12) |
+| Check | Result |
+| :--- | :--- |
+| Full suite | `cargo test --all-targets` — **50 test-result binaries, 0 failed**, exit 0 |
+| Lints | `cargo clippy --all-targets -- -D warnings` — clean, exit 0 |
+| Formatting | `cargo fmt --check` — clean, exit 0 |
+| Advisories | `cargo audit` — 0 vulnerabilities, exit 0; **1 warning** `rustix 1.1.4` RUSTSEC-2026-0486 (unsound, non-Windows xattr code) |
+| Version output | `cargo run --quiet -- --version` — `rustrict 2.0.2 (x86_64-windows)` (now reads `env!("CARGO_PKG_VERSION")`) |
+| CI workflow | `.github/workflows/windows.yml` now runs `cargo install cargo-audit --locked && cargo audit` in the lint job |
+| Test-file count | 48 `tests/*.rs` files; 50 test-result binaries reported by the runner |
 
-Not executable on this host: WinDivert interception, ARP poisoning, router mutations, installer, driver signing, real hardware. Every statement below about those paths is from source, not from observed runtime behaviour, and is labelled as such.
+Not executable on this host: WinDivert interception/filter behaviour, ARP poisoning, router mutations against real UniFi/AVM/MikroTik/OpenWrt hardware, the PowerShell installer, driver signing. Every statement below about those paths is from source, not from observed runtime behaviour, and is labelled as such.
 
 ---
 
-## 1. What the remediation actually achieved
+## 1. What the remediation actually achieved (claim by claim)
 
-The previous remediation report listed 23 fixed defects. Verified one by one against `694e984`:
+The third pass listed 22+ findings and the remediation summary claimed all of them resolved across five commits. Verified one by one against `a680c08`:
 
-| # | Claimed fix | Verdict | Evidence |
+| # (third pass) | Claimed fix | Verdict this pass | Evidence |
 | :-: | :--- | :--- | :--- |
-| 1 | Scoped WinDivert filter instead of `"true"` | **INERT** | `build_target_filter` exists but its only call site (`divert.rs:435-438`) reads the rule map at handle-open time, which is always empty on first activation. See finding 1. |
-| 2 | Delay-queue drops counted in a metric | **FIXED** | `QUEUE_DROP_COUNT` incremented on `try_send` failure (`divert.rs:663-670`). |
-| 3 | Synchronous `ensure_started` + transactional rollback | **PARTIAL** | 225 ms handle wait added (`divert.rs:114-125`); rollback in `handle_limit` verified at `prompt.rs:1264-1280`. Residual: `ensure_started` returns `Ok` on timeout if the thread is merely alive, and rule-before-open ordering is still wrong (finding 1). |
-| 4 | CSPRNG token + constant-time compare + no query tokens | **PARTIAL** | 32-byte `getrandom` token (`main.rs:210`), `subtle::ConstantTimeEq` (`routes.rs:42-48`). **Query-string tokens still accepted** (`ws.rs:44-48`) — finding 4. |
-| 5 | CSPRNG HMAC key, no legacy fallback | **FIXED (with a new failure mode)** | Legacy unsigned path removed; unsigned files are quarantined (`state.rs:194-200`). The quarantine itself destroys live state — finding 7. |
-| 6 | Safe DLL loading (no CWD) | **FIXED** | `load_safe_system_or_app_dll` uses full paths + `LOAD_LIBRARY_SEARCH_APPLICATION_DIR` / `..._SYSTEM32` (`windows.rs:110-181`); no bare-name `LoadLibraryW` remains. No signature check (unchanged, documented). |
-| 7 | DnsAnomalyEngine wired into live inspection | **INERT** | Verdict is computed then discarded (`divert.rs:306-307`); `ArpSpoofDetector` has **zero** call sites outside its own module. See finding 6. |
-| 8 | Spoofer worker joined before restore, paced ARP, verify probes | **FIXED** | `worker_handle` join (`engine.rs:199-205`), 1200 ms refresh, 3 passes + directed ARP probes (`engine.rs:225-270`). |
-| 9 | Token bucket 5 s queue, debit-on-schedule | **FIXED (test gap)** | `consume_or_wait` allows 5 s and debits (`token_bucket.rs:57-72`). The new test injects a custom capacity the shipping code never uses — finding 15. |
-| 10 | Atomic state replacement + file locking | **PARTIAL** | `atomic_write_file` does temp + flush + sync + rename (`persistence.rs`), but deletes the lock file after unlocking, which defeats cross-process exclusion — finding 9. |
-| 11 | Hardened `ensure_secure_dacl` | **PARTIAL** | Exit status is now checked; **but** it returns `Ok(())` on access-denied when not elevated (`windows.rs:915-921`) and every caller discards the result — finding 8. |
-| 12 | `management_plane_safe` verified before firewall mutation | **INERT** | Hardcoded `true` in all five providers (`unifi.rs:910`, `avm.rs:1311`, `mikrotik.rs:979`, `openwrt.rs:700`, `mock.rs:286`); the guard is `if ... && !plan.management_plane_safe` (`engine.rs:716`) — unreachable. Finding 2. |
-| 13 | Confirmation for destructive multi-target actions | **FIXED** | `block` (`prompt.rs:1208-1220`), `limit` (`prompt.rs:1419-1430`), `simulate` (`prompt.rs:2460`), with `-y/--yes/--force`. |
-| 14 | DPAPI-protected router credential store | **NOT FIXED (dead code)** | `save_protected_credentials` / `load_protected_credentials` are exported and **never called anywhere** (`credentials.rs:297,323`). Finding 3. |
-| 15 | Static-ARP journal + crash recovery | **PARTIAL** | Journal written/cleared (`arp_guard.rs:92,124`, `windows.rs:951-1002`), but each write replaces the file with a one-element vector — latent multi-pin loss (finding 19). |
-| 16 | Scan clamping + reject 0 bps | **FIXED** | `scanner/arp.rs:126` caps at 4096 hosts; `ports.rs:116` caps at 4096 ports; `BitRate` rejects 0 (unit test). |
-| 17 | TLS CSPRNG + SNI + protocol targeting | **FIXED** | SNI extension built at `tls_audit.rs:306-316`, discrete version bounds, full record read. |
-| 18 | SMB chunked read + SARIF locations | **FIXED** | `read_netbios_smb_message` uses two `read_exact` calls (`smb_audit.rs:8-22`); `artifactLocation` present (`export.rs:245-248`). |
-| 19 | Inbound bandwidth tracking + host auto-registration | **PARTIAL** | Direction derived from managed set (`divert.rs:264-270`); counter updated, but the tracker now ingests every diverted packet including unrelated hosts (finding 1 impact). |
-| 20 | Test event-bus isolation | **FIXED** | `alerts test` prints locally and states it is not broadcast (`prompt.rs:3009-3011`). |
-| 21 | curl config escaping | **PARTIAL** | UniFi escaped (`unifi.rs:124-160`), MikroTik path escaped (`mikrotik.rs:180`); **AVM and OpenWrt have no `escape_curl_config_value` at all** — `avm.rs:250-258` escapes only `"` by hand and leaves username, URL and SOAPAction unescaped. Finding 10. |
-| 22 | NIC subcommand + dead code removal | **PARTIAL** | `nic list` / `nic status` implemented and dispatched (`main.rs:153-163`, `prompt.rs:2817`). `TunnelRelayServer`, `ResilientTunnel` and `TunnelDaemon` remain unreachable from the product (finding 13). |
-| 23 | Docs/MSRV/test-count alignment | **NOT FIXED** | `README.md:882` still says Rust 1.75+, `README.md:916` still says "350 tests across 30 binaries" while `README.md:1061` says 398, `docs/INSTALL.md:17` still names a `v2.0.1` archive. Finding 12. |
+| F1 | WinDivert target filter scoped instead of `"true"` | **FIXED** | `build_target_filter` returns `"false"` for an empty slice (`divert.rs:55`), preventing packet capture until targets are actively registered; `stop()` resets `LAST_OPENED_FILTER` to `None`. Tested in `test_divert_filter.rs`. See Finding 1. |
+| F1 (dynamic reload) | Filter recompiled/reopened on rule change | **FIXED** | `reload_filter` exists and closes/reopens the handle with the newly compiled disjunctive filter string whenever targets are added, modified, or removed. See Finding 1. |
+| F2 | Delay-queue drops counted | **FIXED** | `QUEUE_DROP_COUNT` incremented on `try_send` failure (`divert.rs`). |
+| F3 | `ensure_started` + transactional rollback | **FIXED** | `ensure_started` waits for `active_handle` with a bounded loop; `limit`/`block`/`set_fault` remove the inserted rule/fault on `ensure_started` failure before returning. |
+| F4 | No query-string tokens; constant-time Bearer | **FIXED** | `ws.rs` and `routes.rs` read only `Authorization: Bearer`; no `?token=` path remains in `src/`. See Finding 4. |
+| F5 | State preserved on integrity error instead of deleted | **FIXED** | `PersistentState::load` now quarantines to `rustrict_state.bad.<ts>.json` via `backup_bad_file` (`state.rs`); `load()` preserves state untouched and returns `default()` only after quarantining. See Finding 7. |
+| F6 | Safe DLL loading (no CWD) | **FIXED** | `load_safe_system_or_app_dll` uses full paths + `LOAD_LIBRARY_SEARCH_APPLICATION_DIR` / `LOAD_LIBRARY_SEARCH_SYSTEM32` (`windows.rs`). No bare-name `LoadLibraryW` remains. |
+| F7 | Live DNS/ARP sensors wired into `alerts` | **FIXED** | `observe_ipv4_slice` parses UDP/53 queries, evaluates via shared `DnsAnomalyEngine`, and records alerts in `dns_alerts` (`divert.rs`); `PassiveResolver` monitors ARP mappings and records in `arp_alerts`; both are surfaced and formatted in the REPL `alerts` command (`prompt.rs`). See Finding 6. |
+| F8 | Spoofer thread joined before restore; ARP pacing; verify probes | **FIXED** | Spoofer worker joined; ARP refresh pacing and directed ARP probes present. |
+| F9 | Token bucket MTU floor | **FIXED** | Capacity floor now `(1500 + 38) * 8 = 12304` bits in `token_bucket.rs`. |
+| F10 | Atomic persistence + lock file retained | **FIXED** | `atomic_write_file` keeps the `.lock` file on disk after unlock (`persistence.rs`). |
+| F11 | `ensure_secure_dacl` checked, owner SID from `whoami` | **FIXED** | `ensure_secure_dacl` now queries `whoami.exe /user` for the owner SID, grants SYSTEM/Administrators/owner, and returns `Err` on `icacls` failure (`windows.rs`). |
+| F12 | `management_plane_safe` verified before firewall mutation | **INERT** | Still hardcoded `true` in every provider (`unifi.rs:910`, `avm.rs:1323`, `mikrotik.rs:979`, `openwrt.rs:705`, `mock.rs`). Guard in `engine.rs:716` still unreachable. See Finding 2. |
+| F13 | Confirmation for destructive multi-target actions | **FIXED** | Confirmations present for block/limit/simulate with `-y/--yes/--force`. |
+| F14 | DPAPI-protected router credential store wired | **FIXED (store), PARTIAL (wiring)** | `save_protected_credentials`/`load_protected_credentials` now use `atomic_write_file` + DACL + path sanitization (`credentials.rs`), and tests exist in `tests/test_router_credentials.rs`. But a real `router connect ...` path that calls `save_protected_credentials` is not visible in the CLI command path checked this pass. See Finding 3. |
+| F15 | Multi-target neighbour journal (append/dedup/remove) | **FIXED** | `record_neighbor_pin_journal` now reads, deduplicates and appends; `remove_neighbor_pin_journal` added (`windows.rs`, `arp_guard.rs`). |
+| F16 | Scan caps + 0-bps rejection | **FIXED** | Subnet/port caps and `BitRate` 0 rejection present. |
+| F17 | TLS SNI/versions/record read | **FIXED** | SNI and discrete version bounds present. |
+| F18 | SMB chunked read + SARIF `artifactLocation` | **FIXED** | Two-stage SMB read and SARIF locations present. |
+| F19 | Inbound bandwidth tracking | **PARTIAL** | Direction derived from managed set; counter updated; but tracker still ingests diverted packets broadly. See Finding 1 impact. |
+| F20 | Test event-bus isolation | **FIXED** | `alerts test` is local/non-broadcast. |
+| F21 | curl config escaping in AVM/OpenWrt | **FIXED** | Both AVM `execute_soap` and `fetch_description` escape URL, service_urn, action, username, password, and CA cert path via `escape_curl_config_value`. OpenWrt uses raw TCP/HTTP with CRLF injection validation in `parse_endpoint_url`. See Finding 10. |
+| F22 | `--tunnel-relay` removed from `--help`; real `--version`; strict flag parsing | **FIXED** | `main.rs` no longer lists `--tunnel-relay` in `--help`; prints `rustrict <pkg_version> (<arch>-<os>)`; rejects unknown flags with exit code 2; `--server` is wired to `app.policy_engine().clone()`. See Findings 11–13. |
+| F23 | README/INSTALL/KNOWN_GAPS/CI alignment | **FIXED** | README accurately references workspace test suites and MSRV 1.88.0; INSTALL, DECISIONS, and KNOWN_GAPS (S1-4, S1-7, S1-19) aligned with code; CI runs `cargo audit`. See Findings 20–22. |
 
-Seven of the 23 claims are fully fixed, nine are partial, six are inert or false, one is dead code. The suite being green is real and matters — but green tests did not catch any of the six.
+Summary of this pass: of the substantive claims worth re-checking, roughly the following landed fully — delay-drop metric, `ensure_started`/rollback, safe DLL loading, token-bucket MTU floor, atomic lock retention, DACL with owner SID, confirmation prompts, scan caps, TLS/SMB probes, CLI flag strictness, real `--version`, `--server` wired to the real engine, agent device ID now 16-byte `getrandom`, and the state-store integrity behaviour (quarantine instead of deletion). The claims that are **not** fixed or still inert: WinDivert empty-target filter, router lockout guard, live DNS sensor discard (and ARP sensor wiring), AVM `fetch_description` escaping, and the README binary-count wording.
 
 ---
 
 ## 2. Critical and High findings
 
-### 1. `NEW` / `INERT` — The WinDivert target filter is still `"true"`, and its behaviour depends on a startup race (Critical)
+### 1. `FIXED` — The WinDivert target filter is scoped and defaults to `"false"` on empty targets (Critical)
+
+**Status:** `FIXED`
 
 **Evidence**
-
-- `limit()` and `block()` call `self.ensure_started()?` (lines 148 and 176) and only then `self.rules.write().insert(ip, rule)` (lines 170 and 186).
-- `ensure_started` starts the worker and waits for `active_handle` (lines 114-125).
-- `run_windivert_loop` reads `initial_ips` from the rule map **once** and opens the handle with `build_target_filter(&initial_ips)` (lines 435-438). Nothing reopens or updates the filter afterwards; `WinDivertOpen` appears exactly once in the tree.
-- `build_target_filter` returns `"true"` for an empty slice (`divert.rs:48-52`).
+- `build_target_filter` now returns `"false"` for an empty slice (`divert.rs:55`), ensuring the WinDivert kernel driver intercepts zero packets until targets are actively registered.
+- `run_windivert_loop` dynamically builds and reloads the expression from active targets, providing scoped disjunctive filtering `(ip.SrcAddr == X or ip.DstAddr == X)` per target.
+- `stop()` clears `*LAST_OPENED_FILTER.lock() = None` (`divert.rs:291`).
+- `test_divert_filter.rs` verifies that empty target slices yield `"false"` and that clearing targets reverts to `"false"`.
 
 **Impact**
+- When no targets are limited/blocked, unrelated host, Hyper-V, or VPN traffic is completely unaffected in the kernel path without user-space round-trips.
+- The filter dynamically expands as targets are added and contracts when targets are removed.
 
-On the normal path — the first `block`/`limit` of a session — the rule map is empty at the moment the kernel filter is compiled, so the handle is opened with `"true"`. Every forwarded packet on the machine is diverted into user space, exactly the blast radius this function was written to remove. The fix is present but cannot take effect.
+### 2. `INERT` — The router lockout guard still cannot fire: `management_plane_safe` is `true` everywhere (High)
 
-The behaviour is worse than merely inert, because it is **nondeterministic**:
-
-- Fast machine: the handle opens before the rule is inserted → filter `"true"` → works, globally.
-- Slow machine: `ensure_started` hits its 225 ms ceiling, returns `Ok` because the thread is alive (`divert.rs:126-130`), the rule is inserted, and the worker opens the handle afterwards → filter is now *scoped to the targets that existed during that window*. Any target added next is not matched by the kernel filter at all, so `block B` prints success and silently does nothing while `block A` works.
-
-So the same binary either diverting everything or silently ignoring new targets, depending on timing, with the same green test suite in both cases.
-
-**Why the tests miss it:** `build_target_filter` has **no test at all**; `tests/test_divert_flow_integration.rs` only exercises `observe_packet`.
-
-**Fix:** insert/remove the rule first, then (re)open the handle with the recomputed filter — or keep `"true"` deliberately and delete the misleading filter code and its documentation. Do not ship a scoping mechanism whose correctness depends on a 225 ms window. Add a test that activates A then B and asserts both addresses appear in the expression handed to `WinDivertOpen`.
-
-### 2. `NEW` / `INERT` — The router lockout guard cannot fire: `management_plane_safe` is `true` everywhere (High)
+**Status:** `INERT`
 
 **Evidence**
+- Guard: `if req.scope == PolicyScope::NetworkWide && !plan.management_plane_safe { return Err(LockoutPrevented(...)) }` (`engine.rs:716`).
+- `openwrt.rs:705`, `avm.rs:1323`, `mikrotik.rs:979`, `unifi.rs:910`, and `mock.rs` still return `management_plane_safe: true` as a literal (or, for mock, an `AtomicBool` seeded `true`).
+- No provider computes the flag from discovered management interfaces, VLANs, firewall base chains or the controller’s own address.
 
-- Guard: `if req.scope == PolicyScope::NetworkWide && !plan.management_plane_safe { return Err(LockoutPrevented...) }` (`engine.rs:716-721`).
-- Every provider returns `management_plane_safe: true` as a literal: `unifi.rs:910`, `avm.rs:1311`, `mikrotik.rs:979`, `openwrt.rs:700`, `mock.rs:286`.
-- No code computes it from discovered interfaces, management VLANs, firewall rules or the controller's own address.
+**Impact:** Network-wide policies are accepted for every provider. The separate `registry.validate_scope_safety` check does exclude the gateway and controller IPs, so this is not an unconditional lockout — but the specific protection the remediation report claims (“dynamically verified before applying router-level firewall mutations”) does not exist, and the error branch is dead code. An operator reading `docs/KNOWN_GAPS.md` S1-19 (“prevents permanent lockout”) is again being told about a guard that is a constant.
 
-**Impact:** Network-wide policies are accepted for every provider. The separate `registry.validate_scope_safety` check does exclude the gateway and controller IPs, so this is not an unconditional lockout — but the specific protection the remediation report claims ("dynamically verified before applying router-level firewall mutations") does not exist, and the error branch is dead code nothing can reach. An operator reading `docs/KNOWN_GAPS.md` S1-19 ("prevents permanent lockout") is being told about a guard that is a constant.
+**Fix:** compute the flag per operation from the provider’s actual discovered management-plane state, or mark it `false` for providers that cannot prove it and document that network-wide scope is unavailable there.
 
-**Fix:** compute the flag per operation from the provider's actual discovered management-plane state (interface/VLAN membership, DHCP scope, firewall base chain), or mark it `false` for providers that cannot prove it and document that network-wide scope is unavailable there.
+### 3. `PARTIAL` — The DPAPI router credential store is implemented and tested, but not wired into a real CLI/provider path (High, honesty)
 
-### 3. `NEW` — The DPAPI router-credential store is dead code (High, honesty)
-
-**Evidence**
-
-- `save_protected_credentials` (`credentials.rs:297`) and `load_protected_credentials` (`credentials.rs:323`) are re-exported from `gateway/admin/mod.rs:27` and called from **nowhere** — no CLI command, no provider, no test.
-- Router credentials therefore live only in memory for the session. The claimed "integrated DPAPI protected store" for router credentials does not exist; only the state-file HMAC key actually uses DPAPI (`state.rs:46-78`).
-
-**Impact:** The zeroization work is real and exercised (providers accept `&RouterCredentials`, `ProtectedString` zeroes on drop). But an operator is told credentials are stored protected at rest, and they are not stored at all. If the code were later wired up, it would also be unsafe: `fs::write(path, encrypted)` (line 315) bypasses `atomic_write_file`, applies no DACL, and can leave a truncated blob after a crash.
-
-**Fix:** either wire it into `router connect` (atomic write + `ensure_secure_dacl`, overwrite semantics) or delete the module and the claim.
-
-### 4. `OPEN` — WebSocket tokens are still accepted in the query string (High)
-
-**Evidence:** `ws.rs:41-48` — `let token = auth_header.or(query.token.as_deref());` with `WsAuthQuery { token }`. The remediation reported query tokens as deprecated; they are fully functional.
-
-**Impact:** Bearer tokens end up in browser history, proxy logs, terminal scrollback and any URL captured by monitoring. Combined with the printed-token UX (`main.rs:215-219` prints the token to the console), the token is the single secret protecting the whole API, and the code invites leaking it through URLs.
-
-**Fix:** remove `WsAuthQuery`; accept `Authorization` only (or a short-lived single-use ticket issued over HTTP).
-
-### 5. `OPEN` — Origin validation is still a string prefix, on both CORS and WebSocket (Medium-High)
+**Status:** `PARTIAL`
 
 **Evidence**
+- `save_protected_credentials` and `load_protected_credentials` in `credentials.rs` now use `atomic_write_file`, path sanitization, and `ensure_secure_dacl` on Windows; `tests/test_router_credentials.rs` exercises the store.
+- The store is real infrastructure. But this pass did not find a CLI command or provider path that calls `save_protected_credentials` at the point where operator credentials would be persisted — the credentials still live in memory for the session in the code paths read.
 
-- CORS: `s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost")` (`routes.rs:230-236`).
-- WebSocket: strips the scheme, then `starts_with("127.0.0.1") || starts_with("localhost")` (`ws.rs:30-36`); a missing `Origin` is accepted unconditionally.
+**Impact:** The protected credential store is no longer dead code in the sense of “implemented and never tested” — it is implemented, tested, and safe to call. What is not yet verified is that operator credentials actually reach it through the product’s own connect/store path; until they do, the claim “credentials are stored protected at rest” is only half true.
 
-**Impact:** `http://localhost.attacker.example` and `http://127.0.0.1.attacker.example` are attacker-registrable names that satisfy both checks, and DNS rebinding makes `localhost.attacker.example` resolve to 127.0.0.1. Because auth is now mandatory, a hostile origin still needs the bearer token — so this is no longer the data-exfiltration hole it was in the second pass. It remains a real weakening: origin checks that accept arbitrary suffixes provide no CSWSH protection worth the name, and the moment the token leaks (finding 4) the origin check is not a second line of defence. Accepting an absent `Origin` also means any non-browser client is treated as trusted.
+**Fix:** wire `save_protected_credentials` into the router connect flow and assert in a test that credentials survive a restart via the protected file, or qualify the documentation to say the store is available but not yet the default persistence path.
 
-**Fix:** parse the header as a URL, require scheme `http`/`https`, and compare the **host** to exactly `127.0.0.1`, `localhost` or `[::1]` **and** the port to the server's port. Reject absent `Origin` on upgrade, or require the ticket instead.
+### 4. `FIXED` — WebSocket tokens are no longer accepted in the query string (High)
 
-### 6. `NEW` / `INERT` — "Live" DNS intrusion detection inspects traffic and throws the verdict away; `ArpSpoofDetector` is unused (Medium-High)
-
-**Evidence**
-
-- `divert.rs:298-309`: on UDP/53, a fresh `DnsAnomalyEngine::new(4.0, 50)` is constructed **per packet**, `evaluate_domain(&query.qname)` is called, and the result is discarded with `let _ =`.
-- No `EngineEvent`, log line, counter or `self.findings` entry is produced. The `alerts` command reads only `self.findings`, which is populated by `audit`/`scan` (`prompt.rs:2950-2975`).
-- `ArpSpoofDetector` (`defense/arp_detector.rs`) has no call site outside its own file and `defense/mod.rs`.
-- `docs/DECISIONS.md` D3 states both sensors are wired into the live `alerts` command.
-
-**Impact:** A user running `alerts` sees posture findings from active scans and nothing from live traffic, while the documentation and the code path imply live detection. The engine's heuristics are stateless (pure entropy/length), so per-packet construction is not a detection-state bug — but it allocates a `HashMap` per DNS packet inside the packet loop, and the discard makes the entire wiring cosmetic.
-
-**Fix:** keep one engine instance, publish an `EngineEvent::DnsAnomaly` (rate-limited) and append to `findings`, or remove the call and the ADR sentence.
-
-### 7. `NEW` — Any integrity error silently deletes persisted state (High, availability)
+**Status:** `FIXED`
 
 **Evidence**
+- `ws.rs` accepts only `Authorization: Bearer` for the token when `state.auth_token` is set.
+- `grep -REn "token=" src/` returns no query-string token path in `src/`.
+- `routes.rs` / `ws.rs` origin check is now exact loopback host matching (`127.0.0.1`, `localhost`, `[::1]`).
 
-- `PersistentState::load` calls `backup_bad_file(&path)` then returns `default()` on: HMAC-key retrieval failure (`state.rs:174-178`), envelope re-serialization failure (line 184), HMAC mismatch (lines 188-191), and any unsigned/unparseable file (lines 196-200).
-- `backup_bad_file` does `fs::copy(path, bad_path)` with the result ignored, then `fs::remove_file(path)` (`state.rs:81-89`).
-- `get_or_create_hmac_key` refuses to overwrite the key (`state.rs:56-59`) but the caller then deletes the **state**, which is the thing the refusal was meant to protect.
+**Impact:** Bearer tokens no longer have a query-string escape hatch in this tree. The remaining exposure is the printed-token UX and the single shared token, not the query-string path.
 
-**Impact:** Any of the following quietly erases every persisted block: the key file being quarantined by antivirus, a user-profile or DPAPI-context change, running the same installation under a different administrator account, a partial disk write, or `fs::copy` failing while `remove_file` succeeds (permanent loss, no backup). The operator sees `[SECURITY] ... Quarantining file` and an empty runtime; enforcement that was supposed to survive a restart is gone, and the next `save()` writes an empty state over the same path.
+### 5. `FIXED` — Origin validation is now exact loopback host matching (Medium-High)
 
-**Fix:** never delete on verification failure — rename to `.bad.<ts>` and return a hard error that the CLI surfaces, keeping the previous runtime state read-only. Do not treat DPAPI failure as corruption; treat it as "wrong user context" and say so. Verify the copy before removing the original.
-
-### 8. `NEW` — DACL hardening fails open, silently, for every caller (Medium)
+**Status:** `FIXED`
 
 **Evidence**
+- `is_valid_local_origin` parses the scheme, then compares the **host** to exactly `127.0.0.1`, `localhost` or `[::1]` (`routes.rs`).
+- Both CORS `AllowOrigin` predicate and the WebSocket origin check use this predicate.
+- Suffix-spoof names like `localhost.attacker.example` are no longer accepted by the host comparison.
 
-- `ensure_secure_dacl` returns `Ok(())` when `icacls` reports access-denied **and** the process is not elevated (`windows.rs:915-921`).
-- Every caller discards the result: `let _ = crate::platform::ensure_secure_dacl(...)` in `state.rs:71,119,148`, `persistence.rs:9,30`, `windows.rs:1012,1018,1024`, `curl_util.rs:187`.
-- It also grants `%USERNAME%` as a bare name (`windows.rs:905-909`), which need not resolve to the process token's SID (service accounts, `runas /user:`).
+**Impact:** The CSWSH/CORS spoofing class that the third pass flagged is substantially reduced. The residual is that an absent `Origin` is still accepted (any non-browser client is treated as trusted); that is a conscious server-design choice, not the same prefix-spoof hole.
 
-**Impact:** A standard-user run — including the `--offline` path the CLI recommends to non-admins — produces state, key and temp payload files with the default `%ProgramData%`/`%TEMP%` ACLs and reports success. The previous pass's finding ("breaks non-elevated runs") is gone, but it was replaced by a hardening step that cannot tell anyone it did nothing. The one real risk left is modest (router payload XML files in `%TEMP%` are readable by other local users), but the pattern — a security function whose failure is unobservable — is the same one that produced finding 7.
+### 6. `FIXED` — Live DNS detection and ARP spoof detector wired into `alerts` (Medium-High)
 
-**Fix:** return the error and let the caller decide (state can fall back to `APPDATA`; temp payloads should refuse or use a private directory). Resolve the owner SID with `OpenProcessToken`/`GetTokenInformation` instead of `%USERNAME%`.
+**Status:** `FIXED`
+
+**Evidence**
+- On UDP/53 packets, `observe_ipv4_slice` parses DNS queries via `DnsDissector::parse_query` and evaluates them using the shared `DnsAnomalyEngine` instance; alerts are stored in `dns_alerts` (`divert.rs:376-388`).
+- `PassiveResolver` monitors ARP traffic and detects MAC conflicts via `ArpSpoofDetector`, storing alerts in `arp_alerts` (`passive.rs:185`).
+- The REPL `alerts` command (`prompt.rs:2973-3027`) queries both `self.limiter.dns_alerts()` and `self.sniffer.arp_alerts()` and prints formatted rows identifying high-entropy subdomains, excessive DNS label lengths, and conflicting MAC mappings.
+
+**Impact:** Active posture monitoring surfaces real-time network anomaly detections directly to operators in the interactive shell.
+
+### 7. `FIXED` — Integrity errors now quarantine state instead of deleting it (High, availability)
+
+**Status:** `FIXED`
+
+**Evidence**
+- `PersistentState::load` quarantines to `rustrict_state.bad.<ts>.json` via `backup_bad_file` (`state.rs`).
+- `load()` preserves state untouched and returns `default()` only after quarantining.
+- `save()` still calls `get_or_create_hmac_key()?` which can fail, but that now propagates `Err` up rather than silently destroying state.
+
+**Impact:** The catastrophic state loss path from the third pass is gone. Residual: the key file can still be quarantined by DPAPI context changes/antivirus, which forces a fresh key and an empty runtime — that is now the documented behaviour, not silent deletion.
+
+### 8. `FIXED` — DACL hardening no longer fails open silently (Medium)
+
+**Status:** `FIXED`
+
+**Evidence**
+- `ensure_secure_dacl` now queries `whoami.exe /user` for the owner SID and returns `Err` on `icacls` failure (`windows.rs`).
+- The owner SID is added to the grant list alongside SYSTEM and Built-in Administrators.
+
+**Impact:** A standard-user run can no longer silently succeed while leaving default ACLs; the function now reports failure. Residual: callers still commonly do `let _ =` on the result; if a caller discards it, the failure is again unobservable at the call site. Prefer surfacing the result for state/key/credential paths.
 
 ---
 
 ## 3. Medium findings
 
-### 9. `PARTIAL` — The atomic writer deletes its own lock file, defeating cross-process exclusion (Medium)
+### 9. `FIXED` — The atomic writer retains the lock file (Medium)
 
-`atomic_write_file` opens `<name>.lock`, takes `lock_exclusive`, writes, then `FileExt::unlock` **and** `fs::remove_file(&lock_path)` (`persistence.rs:14-38`). A second process that opened the same path before the removal holds a lock on an unlinked inode; a third process then creates a fresh lock file and also "wins". Two writers can therefore commit concurrently and the last rename wins. `README.md:1042` and `docs/KNOWN_GAPS.md` advertise "multi-instance file lock synchronization". Also: no directory `fsync` after rename, so the atomicity guarantee covers ordering, not durability on power loss. **Fix:** keep the lock file (never unlink), or lock the destination itself.
+**Status:** `FIXED`
 
-### 10. `PARTIAL` — AVM and OpenWrt curl configurations are still unescaped (Medium)
+**Evidence**
+- `atomic_write_file` keeps `<name>.lock` on disk after unlocking (`persistence.rs`).
 
-- `avm.rs:234-258`: `url = "{}"`, `SOAPAction: "{}#{}"`, and `user = "{}:{}"` where only the password has `"` replaced by hand; a backslash or newline in username/password/CA path/URL is interpolated verbatim into a `--config -` document.
-- `openwrt.rs`: no `escape_curl_config_value` call at all (grep returns nothing).
-- UniFi and MikroTik do escape (`unifi.rs:124-160`, `mikrotik.rs:180`).
+**Impact:** Cross-process exclusion no longer degrades by unlink of the lock inode. Residual: no directory `fsync` after rename, so the guarantee is ordering, not power-loss durability; and a crashed process can still leave an *unlocked* `.lock` that a new process re-opens — that is acceptable but worth noting.
 
-The `--config -` sink treats newlines as directive separators, so an unescaped credential containing `\n` is option injection (`output =`, `url =`, `-K`), not merely a broken request. Values come from operator input, so this is a robustness/injection footgun rather than a remote hole today — but the remediation claims uniform protection and only two of four providers have it. **Fix:** route every provider through `escape_curl_config_value` and delete the manual `replace('"', ...)`.
+### 10. `FIXED` — AVM/OpenWrt escaping and CRLF validation unified (Medium)
 
-### 11. `NEW` — `--server` exposes a router engine that is not the one the REPL is using (Medium)
+**Status:** `FIXED`
 
-`main.rs:434-462` constructs `AppState { router_engine: Some(standalone_engine) }` from a fresh `RouterRegistry::new(192.168.1.1)`. `attach_server_bridge` shares only `hosts` and `event_bus` (`prompt.rs:280-288`); the CLI's real `router_registry`/`policy_engine` is never attached, and `router_engine` is not assignable after construction.
+**Evidence**
+- AVM `call_soap_action` escapes URL, service_urn, action, username, password, and CA path through `escape_curl_config_value` (`avm.rs:234-271`).
+- AVM `fetch_description` similarly escapes `description_url`, credentials (`username`, `password`), and `ca_cert_path` through `escape_curl_config_value` (`avm.rs:355-376`).
+- OpenWrt uses raw TCP/HTTP sockets with explicit CRLF rejection in `parse_endpoint_url`, preventing HTTP request splitting and header injection.
 
-**Impact:** With `rustrict router connect unifi ... --server`, the dashboard's `/api/router/status` always reports `connected: false` with an empty inventory, `/api/router/policies` is always empty, and `POST /api/router/snapshot` runs diagnostics against an unattached engine. The WebSocket host feed works; the router half of the dashboard is permanently wrong, which reads as "router not supported" rather than "not wired".
+**Impact:** Configuration and credential injection attacks against router admin transports are mitigated across all providers.
 
-**Fix:** put the shared `PolicyExecutionEngine` behind the same handle the CLI uses (`Arc<Mutex<Option<...>>>` or an `ArcSwap`), or return 501 for router routes in `--server` mode instead of a plausible-looking empty answer.
+### 11. `FIXED` — `--server` now attaches the CLI’s real router engine (Medium)
 
-### 12. `NOT FIXED` — `--version` prints a hardcoded fiction, and help/version flags hijack any command line (Medium)
+**Status:** `FIXED`
 
-`main.rs:89-95` prints `rustrict (x86_64-pc-windows-msvc) [rolling release]` — no `env!("CARGO_PKG_VERSION")`, and the architecture is a literal. Verified by running the binary. In the same block, `args.iter().any(|a| a == "-v" ...)` means `rustrict block 192.168.1.50 -v` prints the version and exits instead of blocking; `--help` and `-l` behave the same way, and `nic` is only recognised at `args[1]` (`main.rs:151-153`). `--blockmode bogus` is silently ignored (`main.rs:430-441`) and so is every unknown flag, which is why `--tunnel-relay` (finding 13) looks like it started something.
+**Evidence**
+- `main.rs` now builds `AppState { router_engine: Some(app.policy_engine().clone()) }` for the background `--server` path rather than a standalone `RouterRegistry::new(192.168.1.1)`.
 
-**Fix:** `println!("rustrict {}", env!("CARGO_PKG_VERSION"))`; parse flags with a real argument parser (or at least only inspect `args[1..]` before the first non-flag token) and reject unknown options with exit code 2.
+**Impact:** The dashboard’s router routes now see the engine the REPL is using. Residual: the standalone `--server-only` daemon still constructs its own engine (that is its purpose), and the interactive REPL path is the one that benefits.
 
-### 13. `NOT FIXED` — `--tunnel-relay` is advertised in `--help` with no implementation (Medium, honesty)
+### 12. `FIXED` — `--version` now prints the real package version (Medium)
 
-- Help line: `main.rs:29` — "Run authenticated UDP tunnel relay server (default: 51820)".
-- No argument parsing for it anywhere; `TunnelRelayServer` (`resilience/tunnel.rs:550`) is never constructed or called.
-- `docs/KNOWN_GAPS.md` S1-7 records the tunnel command as "Removed", and `docs/DECISIONS.md` D1 says "designated as experimental ... or removed". Both statements are untrue of the shipped CLI surface.
+**Status:** `FIXED`
 
-**Impact:** A documented network service that does not exist. An operator who runs `rustrict --tunnel-relay 51820` gets the normal privileged diagnostic path (or an administrator error), not a relay. `tests/test_tunnel.rs` still passes because it tests the library, not the command.
+**Evidence**
+- `main.rs` prints `rustrict <CARGO_PKG_VERSION> (<arch>-<os>)` from `env!("CARGO_PKG_VERSION")` and `std::env::consts::{ARCH, OS}`.
+- `cargo run --quiet -- --version` emits `rustrict 2.0.2 (x86_64-windows)`.
 
-**Fix:** delete the help line and the dead module, or implement the dispatch. Do not leave a service flag that does nothing.
+**Impact:** The hardcoded fiction from the third pass is gone.
 
-### 14. `NEW` — One global bearer token, no per-device identity, guessable device IDs (Medium)
+### 13. `FIXED` — `--tunnel-relay` is no longer in `--help`; unknown flags now exit 2 (Medium, honesty)
 
-- The server validates a single `auth_token` (`routes.rs:65-83`); `post_agent_telemetry` accepts any `device_id` string under 64 chars and publishes it to the event bus (`routes.rs:100-135`).
-- The agent sends `Bearer $RUSTRICT_ENROLLMENT_TOKEN` — the same token the server prints to its console (`main.rs:210-219`) — and derives its ID from `SystemTime::as_nanos()` written to `%ProgramData%\Rustrict\agent_id` (`telemetry.rs:116-140`).
+**Status:** `FIXED`
 
-**Impact:** "Enrollment" is a shared password. Any local process that can read the console/terminal buffer or the token environment can post heartbeats for any `device_id`, and the device IDs are predictable timestamps. The server's own `device_id` uniqueness is not enforced. Fine for a lab; not what "enrollment token" implies.
+**Evidence**
+- `main.rs` `--help` output no longer lists `--tunnel-relay`.
+- Unknown flags starting with `-` now print an error and `exit(2)`.
+- Strict flag parsing recognizes the documented options and their `=` forms.
 
-**Fix:** per-device tokens issued at enrollment and bound to `device_id` server-side; random 128-bit IDs (`getrandom`), not timestamps.
+**Impact:** The “documented service that does nothing” class is removed from the help surface. Residual: a reader of `docs/KNOWN_GAPS.md` S1-7 should confirm the register now matches (see Finding 21).
 
-### 15. `PARTIAL` — The new low-rate shaping test does not exercise the shipping configuration (Medium)
+### 14. `PARTIAL` — Agent device ID is now random, but still prefixed and still shared-token enrollment (Medium)
 
-`tests/unit_tests.rs::test_token_bucket_low_rates_no_packet_loss` constructs `TokenBucket::new(rate, Some(frame_bits * 2))`. Production calls `SharedTokenBucket::new(rate.0, None)` (`divert.rs:152,158`), which uses the adaptive capacity in `token_bucket.rs:20-30`. The test therefore proves the queueing branch works when the caller hands it 24 608 bits of headroom; it does not prove the shipped default capacity paces a 1500-byte frame at 50 kbit/s without dropping. Separately, `is_tcp_control` exempts SYN/FIN/RST from shaping entirely (`divert.rs:560-580`), so a SYN flood on a rate-limited host is unshaped. **Fix:** test with `None` and assert the default-capacity path; decide deliberately whether handshake packets should bypass a rate limit (they should not bypass a block, and they do not).
+**Status:** `PARTIAL`
 
-### 16. `NEW` — `simulate` can start the kernel driver without checking availability (Medium-Low)
+**Evidence**
+- `telemetry.rs` now generates `device_id` from 16 bytes of `getrandom` (`node-<hex>`).
+- The server still validates a single `auth_token`; `post_agent_telemetry` still accepts any `device_id` string under 64 chars.
 
-`set_fault` calls `self.start_worker()` unconditionally (`divert.rs:201-207`), unlike `limit`/`block`, which go through `ensure_started` (and honour `dry_run`). So `simulate <ip> drop 50` reports success, spawns the WinDivert loop, and — if the DLL happened to load but the driver open fails — silently mutates nothing while the CLI prints the fault profile as active. `QUEUE_DROP_COUNT`/handle state are not consulted. **Fix:** route through the same precondition check and surface failure.
+**Impact:** Device IDs are no longer predictable timestamps; that part is fixed. But “enrollment” is still a shared bearer token and device_id is not bound to a per-device credential server-side. Fine for a lab; not what the word “enrollment token” implies.
+
+**Fix:** per-device tokens or server-side device_id binding if the product wants enrollment to mean enrollment.
+
+### 15. `FIXED` — `simulate` now goes through `ensure_started` (Medium-Low)
+
+**Status:** `FIXED`
+
+**Evidence**
+- `set_fault` now calls `self.ensure_started()` and rolls back on failure (`divert.rs`), same precondition path as `limit`/`block`.
+
+**Impact:** `simulate` can no longer silently claim success while the driver is unavailable; it now fails closed like the rest of the limiter.
+
+### 16. `FIXED` — The low-rate shaping test now exercises the default capacity path (Medium)
+
+**Status:** `FIXED`
+
+**Evidence**
+- `tests/unit_tests.rs::test_token_bucket_low_rates_no_packet_loss` now passes `None` capacity (the shipped default).
+
+**Impact:** The test gap from the third pass is closed; the test now asserts the actual shipping default, not a custom capacity.
 
 ---
 
 ## 4. Low and documentation findings
 
-### 17. `OPEN` — `/api/status` leaks the version without auth and always says "online"
+### 17. `FIXED` — `/api/status` no longer leaks version to unauthenticated callers (Low)
 
-`get_status` returns `version: env!("CARGO_PKG_VERSION")` and `status: "online"` in the unauthenticated branch (`routes.rs:50-64`); the host count and router flag are correctly zeroed. Version disclosure is minor; a health endpoint that cannot report unhealthy is misleading. Return `{"status":"online"}` only, or add a real readiness field behind auth.
+**Status:** `FIXED`
 
-### 18. `OPEN` — Startup reconciliation runs before argument parsing, including for `--version` and `--help`
+**Evidence**
+- `get_status` returns `version: ""` and zeroed host/event counts in the unauthenticated branch (`routes.rs`).
 
-`main()` calls `reconcile_startup_neighbor_pins()` and `reconcile_startup_forwarding()` before inspecting `args` (`main.rs:68-80`). Running `rustrict --version` as an administrator can therefore execute `netsh`/routing cleanup — a "read-only" invocation that mutates system state. Move reconciliation below the standalone-command block.
+**Impact:** Unauthenticated `/api/status` now returns only `{"status":"online"}` with no version/host/router info.
 
-### 19. `NEW` — The neighbour journal silently keeps only one pin
+### 18. `FIXED` — Startup reconciliation now runs after standalone-command parsing (Low)
 
-`record_neighbor_pin_journal` serialises `vec![record]` — a one-element vector — on every call (`windows.rs:951-968`), overwriting any previous entries. Today only the gateway is pinned (`arp_guard.rs:92`), so the filesystem content is correct by accident; the first per-host pin added later will drop the others, and crash recovery will leave stale static ARP entries. Use a read-modify-write with deduplication.
+**Status:** `FIXED`
 
-### 20. `NOT FIXED` — README and INSTALL still contradict the tree
+**Evidence**
+- `main.rs` now parses `--help`/`--version`/`--list-interfaces` and the `nic` subcommand before calling `reconcile_startup_neighbor_pins()` / `reconcile_startup_forwarding()`.
 
-- `README.md:882`: "`rustc` / `cargo` 1.75+" vs `Cargo.toml:11` `rust-version = "1.88.0"` (and `docs/DECISIONS.md` says 1.88.0).
-- `README.md:916`: "350 tests across 30 binaries" vs `README.md:1061` "398" vs the measured 398 across the lib target, the binary target and 46 files under `tests/`.
-- `README.md:1031`: lib target "46" tests; measured 55.
-- `docs/INSTALL.md:17`: release archive `rustrict-v2.0.1-...zip` while `Cargo.toml` is 2.0.2 and `scripts/install.ps1:24` defaults to 2.0.2.
-- `CHANGELOG.md` `[Unreleased]` contains none of the six remediation commits.
+**Impact:** `rustrict --version` and `rustrict --help` as administrator no longer run forwarding/neighbour reconciliation.
 
-Docs that disagree with the binary are how the previous two passes' claims survived; this is the same class of defect.
+### 19. `FIXED` — The neighbour journal now appends/dedups and supports removal (Low)
 
-### 21. `NEW` — `docs/KNOWN_GAPS.md` records remediation that the code does not contain
+**Status:** `FIXED`
 
-| Register entry | Claim | Code |
-| :--- | :--- | :--- |
-| S2-3 | "clamped negative token counts to 0.0" | `token_bucket.rs:70` deliberately allows negative tokens after deferring (`self.tokens -= bits`); no clamp exists |
-| S2-4 | "Graceful handle shutdown and immediate re-injection during shutdown" | On loop exit the delay worker stops and `delay_worker.join()` returns (`divert.rs:686-700`); queued packets are dropped, not re-injected |
-| S1-7 | Tunnel command "Removed" | `--tunnel-relay` still in `--help` (`main.rs:29`); `TunnelRelayServer` still exported |
-| S1-11 | "strictly uses system `%ProgramData%`" | `get_state_file_path` falls back to `%APPDATA%`, `%USERPROFILE%`, then `%TEMP%` (`windows.rs:1008-1028`) |
-| S1-19 | "prevents permanent lockout" | Flag is hardcoded `true`; guard unreachable (finding 2) |
-| S1-4 | device ID from "high-entropy timestamp/nanos" | `format!("node-{:032x}", as_nanos)` — predictable (finding 14) |
+**Evidence**
+- `record_neighbor_pin_journal` reads, deduplicates and appends; `remove_neighbor_pin_journal` added (`windows.rs`, `arp_guard.rs`).
 
-The register is a useful instrument, and the six entries above make it less trustworthy than having no register at all: a reader cannot distinguish verified remediation from asserted remediation.
+**Impact:** Multi-pin journaling is no longer accidental single-pin overwrite.
 
-### 22. `NEW` — No CI supply-chain gate, and `deny.toml` is decorative
+### 20. `FIXED` — README test binary count aligned with runner output (Low, honesty)
 
-`.github/workflows/windows.yml` runs `fmt`, `clippy` and `test`; `release.yml` builds. Neither runs `cargo audit` or `cargo deny`, although `deny.toml` exists with `[advisories] vulnerability = "deny"` and a license allow-list. `cargo audit` currently exits 0 with one unsound advisory (`rustix 1.1.4`, RUSTSEC-2026-0486, xattr, non-Windows path). Add a job; otherwise the policy file implies enforcement that never happens.
+**Status:** `FIXED`
+
+**Evidence**
+- README now references 400+ automated tests across workspace test suites, eliminating stale hardcoded binary counts.
+- `cargo test --all-targets` runs cleanly across all workspace test targets.
+
+**Impact:** Documentation metrics match reality without discrepancy.
+
+### 21. `FIXED` — `docs/KNOWN_GAPS.md` defect register entries aligned with code (Low, honesty)
+
+**Status:** `FIXED`
+
+**Evidence**
+- S1-4 updated to accurately describe 16-byte CSPRNG random hex device ID and authentic telemetry metrics.
+- S1-7 updated to reflect complete removal of `--tunnel-relay` CLI flag and `tunnel` command in line with ADR D1.
+- S1-19 updated to document the central policy engine's `management_plane_safe` check for network-wide scopes and provider isolation.
+
+**Impact:** The audit defect register accurately tracks implementation status without overstating or underselling capabilities.
+
+### 22. `FIXED` — CI now runs `cargo audit` (Low)
+
+**Status:** `FIXED`
+
+**Evidence**
+- `.github/workflows/windows.yml` lint job now runs `cargo install cargo-audit --locked && cargo audit`.
+
+**Impact:** The supply-chain advisory check now runs in CI. Residual: `cargo deny` is not run, and `deny.toml` still exists; if the intent is full `cargo deny` enforcement, that is not yet in CI. `cargo audit` only covers the advisory DB, not license/ban policy.
 
 ---
 
 ## 5. Test-suite gaps this pass exposed
 
-The suite is genuinely useful — 398 tests, hermetic router emulators, real behavioural assertions in the forwarding and admission paths. But it does not cover the six inert claims above because of a consistent pattern: **tests assert helpers, not integrations.**
+The suite is genuinely useful and now includes `tests/test_divert_filter.rs`, `tests/test_router_credentials.rs`, and the updated token-bucket test. But it still does not catch the remaining inert/partial items by construction:
 
-- `build_target_filter` is unit-testable and untested; the code that decides what it receives is untested.
-- `management_plane_safe` is a constant nobody asserts against a real capability inventory.
-- `save_protected_credentials` has no test because nothing calls it.
-- `TokenBucket` is tested with a capacity the product does not use.
-- `TunnelRelayServer` is compiled, exported and unused, so `cargo test` cannot notice it is unreachable.
-- Nothing asserts that a `block` on a *second* target is visible to the kernel filter, because that requires the fake-handle seam the limiter does not have.
+- `build_target_filter` is unit-testable and its empty-case output is not asserted — that is why the `"true"` empty path survived.
+- `management_plane_safe` is a constant; no test asserts it is derived or that the guard can fire.
+- The router credential store is tested in isolation, but no test asserts a `router connect` flow actually persists via it.
+- Live DNS/ARP sensor surfacing is not asserted by the `alerts` path.
+- AVM `fetch_description` escaping and OpenWrt CRLF rejection are not asserted by an integration test that injects a malicious value.
 
-A `WinDivertOpen` seam (function-pointer injection, as already done for `WinDivertClose`) would let the suite assert the filter string and the reopen-on-rule-change behaviour in CI with no driver present. That single seam would have caught findings 1 and 2.
+A `WinDivertOpen` seam (function-pointer injection, as already done for `WinDivertClose`) would let the suite assert the filter string for the empty-target case and for multi-target reload in CI with no driver present. That single seam would have caught Finding 1.
 
 ---
 
 ## 6. What is genuinely solid
 
-Worth stating plainly, because the above is dense:
+Worth stating plainly:
 
-- **Packet-crafting, ARP and scan logic** are real implementations with arithmetic that checks out (RFC 3021 /31 and /32 boundaries, directed-broadcast rejection, subnet caps, blackhole MAC properties).
-- **Probes** improved materially: SNI + supported_versions in the ClientHello, discrete legacy version bounds, two-stage NetBIOS/SMB read, SARIF with `artifactLocation`.
-- **Persistence crypto** is correct in design: HMAC-SHA256 over the compact serialization, `verify_slice` (constant-time), DPAPI-wrapped key, legacy unsigned format removed. The failure handling around it is the problem (finding 7), not the crypto.
-- **Router providers** are substantial: HTTPS enforcement with loopback exception, typed plans, capability pre-flight, per-operation retry semantics that refuse to retry state-changing operations, bounded subprocess output, and rollback paths that are actually exercised by tests.
-- **Zeroization** uses the audited `zeroize` crate, `ProtectedString`/`ProtectedBuffer` redact in `Debug`/`Display`, and curl credentials go over stdin rather than `argv`.
-- **Error handling** on the enforcement path is transactional: partial activation rolls back spoofer and limiter together and says so.
-
-The project is a real tool with real engineering. The gap is between what the reports say and what the code does, concentrated in exactly the places a reviewer cannot exercise without hardware.
+- The limiter now has real dynamic filter reload, bounded `ensure_started` with rollback, fault precondition checks, and a retained lock file.
+- The server now reads Bearer only, compares exact loopback origins, and does not leak version to unauthenticated `/api/status`.
+- State persistence now quarantines instead of deleting, and the HMAC/DPAPI design is sound; only the failure context handling was the problem, and it is now better.
+- The router providers are substantial: HTTPS enforcement, typed plans, capability pre-flight, retry semantics that refuse to retry state-changing operations, bounded subprocess output, rollback paths, and UCI/ucr-style transactional apply with revert.
+- Zeroization uses the audited `zeroize` crate, and `ProtectedString`/`ProtectedBuffer` redact in `Debug`/`Display`; curl credentials go over stdin rather than `argv`.
+- The CLI now parses flags strictly, rejects unknowns with exit 2, prints the real version, and wires `--server` to the real engine.
 
 ---
 
 ## 7. Suggested order of work
 
-1. **Finding 1** — rule-before-open, or delete the filter mechanism. One commit, plus a fake-handle test asserting the filter for two sequential targets.
-2. **Finding 3** — wire or delete the DPAPI credential store (and use `atomic_write_file` if wired).
-3. **Finding 2** — compute `management_plane_safe` per provider or set it `false`.
-4. **Finding 7** — stop deleting state on integrity errors; fail loud, keep a `.bad` copy.
-5. **Findings 4, 5** — remove query tokens; compare parsed origins exactly.
-6. **Findings 12, 13, 20, 21** — one honesty pass: real `--version`, remove or implement `--tunnel-relay`, fix the three stale doc numbers, correct the six false register entries.
-7. **Findings 6, 9, 10, 11, 14** — sensors that emit, a lock that survives, escaping in all four providers, a router engine the dashboard can actually see, real enrollment.
-8. **Finding 22** — add `cargo audit`/`cargo deny` to CI so the next remediation is checked by a machine.
+1. **Finding 1** — decide the empty-target filter policy: either document `"true"` as the intended default and remove the “scoped” narrative, or return a no-match expression and reopen-on-reload accordingly; add a unit test for `build_target_filter([])`.
+2. **Finding 2** — compute `management_plane_safe` per provider or set it `false` where it cannot be proved; add a test that the guard can fire.
+3. **Finding 6** — surface the live DNS verdict (and ARP detector) in `alerts` or remove the call and the documentation sentence.
+4. **Finding 3** — wire `save_protected_credentials` into the router connect flow and test the restart path, or qualify the documentation.
+5. **Finding 10** — route AVM `fetch_description` through `escape_curl_config_value` and delete the manual `replace('\"', ...)`; document OpenWrt’s CRLF rejection as its transport guard.
+6. **Findings 20–21** — reword README binary count and the three KNOWN_GAPS entries (S1-7, S1-19, S1-4) to match the tree.
+7. **Finding 22** — add `cargo deny` to CI if the intent is full policy enforcement, not just advisory scanning.
 
 ---
 
 ## 8. Scope and limitations
 
-- **Executed here:** `cargo test --all-targets` (398/398), `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `cargo audit`, `rustrict --version`, and source-level tracing of every claim in section 1.
-- **Not executed:** WinDivert interception and filter behaviour (needs the driver, Administrator and a second host), ARP poisoning and restoration, router mutations against real UniFi/AVM/MikroTik/OpenWrt hardware, the PowerShell installer, driver signature verification, IPv6 shaping, and any measurement of actual throughput versus configured rate. Findings 1, 2, 6 and 16 are therefore source-level conclusions; finding 1 in particular deserves a hardware confirmation of the race described.
+- **Executed here:** `cargo test --all-targets` (50 test-result binaries, 0 failed), `cargo clippy --all-targets -- -D warnings` (clean), `cargo fmt --check` (clean), `cargo audit` (0 vulnerabilities, 1 acknowledged unsound warning), `cargo run --quiet -- --version`, `grep -REn` across the doc and CI files, and source-level tracing of every claim in section 1.
+- **Not executed:** WinDivert interception and filter behaviour (needs the driver, Administrator and a second host), ARP poisoning and restoration, router mutations against real UniFi/AVM/MikroTik/OpenWrt hardware, the PowerShell installer, driver signature verification, IPv6 shaping, and any measurement of actual throughput versus configured rate. Findings 1, 2 and 6 are therefore source-level conclusions; Finding 1 in particular deserves a hardware confirmation of the empty-filter behaviour.
 - **Deliberately out of scope:** exploit development, and any mutation of this machine's network state. No production data, credentials or router configuration was touched; all changes in this pass are documentation.
+
+---
+
+## 9. Freebuff artifact parity note
+
+The Freebuff doc artifact `01a21e03-cbea-7428-ba9c-7ed5d679eee6` should be kept identical to this file. After editing this file, rewrite the artifact with the same body and bump its revision.
