@@ -35,7 +35,8 @@ pub fn atomic_write_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let _ = fs::remove_file(&temp_path);
     let _ = FileExt::unlock(&lock_file);
     drop(lock_file);
-    let _ = fs::remove_file(&lock_path);
+    // Note: Do NOT unlink lock_path. Keeping the lock file on disk ensures all
+    // concurrent processes synchronize on the exact same inode.
 
     res
 }

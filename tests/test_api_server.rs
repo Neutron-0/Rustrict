@@ -267,6 +267,15 @@ async fn test_ws_origin_and_auth_validation() {
         .unwrap();
     assert_eq!(resp.status(), 403);
 
+    // 1b. Suffix-spoofed origin (localhost.attacker.com) -> 403 Forbidden
+    let resp = client
+        .get(&url)
+        .header("Origin", "http://localhost.attacker.com")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
     // 2. Valid local origin without token -> 401 Unauthorized
     let resp = client
         .get(&url)
@@ -276,11 +285,21 @@ async fn test_ws_origin_and_auth_validation() {
         .unwrap();
     assert_eq!(resp.status(), 401);
 
-    // 3. Valid local origin with query token -> Accepted (not 401/403, standard HTTP upgrade response)
-    let authed_url = format!("http://{}/api/ws?token=ws-secret-key", addr);
+    // 3. Query string token is strictly REJECTED (Finding 4 remediation) -> 401 Unauthorized
+    let query_token_url = format!("http://{}/api/ws?token=ws-secret-key", addr);
     let resp = client
-        .get(&authed_url)
+        .get(&query_token_url)
         .header("Origin", "http://127.0.0.1:3000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401, "Query string tokens must be rejected");
+
+    // 4. Valid local origin with Bearer token header -> Accepted (not 401/403)
+    let resp = client
+        .get(&url)
+        .header("Origin", "http://127.0.0.1:3000")
+        .header("Authorization", "Bearer ws-secret-key")
         .send()
         .await
         .unwrap();

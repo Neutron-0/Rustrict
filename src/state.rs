@@ -84,9 +84,17 @@ fn backup_bad_file(path: &Path) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let bad_name = format!("rustrict_state.bad.{}.json", timestamp);
-    let bad_path = path.with_file_name(bad_name);
-    let _ = fs::copy(path, &bad_path);
-    let _ = fs::remove_file(path);
+    let bad_path = path.with_file_name(&bad_name);
+    if fs::rename(path, &bad_path).is_err() {
+        // Fallback to copy then remove only if copy was successful
+        if fs::copy(path, &bad_path).is_ok() {
+            let _ = fs::remove_file(path);
+        }
+    }
+    eprintln!(
+        "[SECURITY] Quarantined corrupted state file to '{}'",
+        bad_path.display()
+    );
 }
 
 fn deserialize_direction_migrating<'de, D>(deserializer: D) -> Result<Direction, D::Error>
@@ -173,8 +181,10 @@ impl PersistentState {
                 let key = match get_or_create_hmac_key() {
                     Ok(k) => k,
                     Err(e) => {
-                        eprintln!("[SECURITY] Unable to retrieve HMAC key: {}", e);
-                        backup_bad_file(&path);
+                        eprintln!(
+                            "[SECURITY] Unable to retrieve HMAC key via DPAPI: {}. State file preserved untouched.",
+                            e
+                        );
                         return PersistentState::default();
                     }
                 };

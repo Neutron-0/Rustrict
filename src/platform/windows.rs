@@ -889,8 +889,26 @@ pub fn get_arp_cache() -> Vec<(Ipv4Addr, MacAddress)> {
     entries
 }
 
+pub fn get_current_user_sid() -> Option<String> {
+    let output = std::process::Command::new("whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    if output.status.success() {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let parts: Vec<&str> = text.trim().split(',').collect();
+        if parts.len() >= 2 {
+            let sid = parts[1].trim().trim_matches('"');
+            if sid.starts_with("S-1-") {
+                return Some(sid.to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Enforces safe DACL permissions on sensitive state directories/files.
-/// Strictly grants only Local SYSTEM and Built-in Administrators, removing inherited permissions.
+/// Strictly grants only Local SYSTEM, Built-in Administrators, and the process owner SID.
 pub fn ensure_secure_dacl(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -902,7 +920,9 @@ pub fn ensure_secure_dacl(path: &std::path::Path) -> Result<(), String> {
             format!("*S-1-5-32-544{}", perm),
             format!("*S-1-5-18{}", perm),
         ];
-        if let Ok(user) = std::env::var("USERNAME") {
+        if let Some(sid) = get_current_user_sid() {
+            args.push(format!("*{}{}", sid, perm));
+        } else if let Ok(user) = std::env::var("USERNAME") {
             if !user.trim().is_empty() {
                 args.push(format!("{}{}", user.trim(), perm));
             }
@@ -914,11 +934,6 @@ pub fn ensure_secure_dacl(path: &std::path::Path) -> Result<(), String> {
             .map_err(|e| format!("Failed to invoke icacls.exe: {}", e))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if !is_privileged()
-                && (stderr.contains("Access is denied") || stderr.contains("denied"))
-            {
-                return Ok(());
-            }
             return Err(format!(
                 "icacls.exe failed on '{}': {}",
                 path.display(),
@@ -948,22 +963,63 @@ pub fn neighbor_journal_path() -> std::path::PathBuf {
     std::path::PathBuf::from("neighbor_journal.json")
 }
 
+pub fn read_neighbor_journal() -> Vec<NeighborJournalRecord> {
+    let path = neighbor_journal_path();
+    if !path.exists() {
+        return Vec::new();
+    }
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(records) = serde_json::from_slice::<Vec<NeighborJournalRecord>>(&bytes) {
+            return records;
+        }
+    }
+    Vec::new()
+}
+
 pub fn record_neighbor_pin_journal(iface: &str, ip: Ipv4Addr) -> Result<(), String> {
     let path = neighbor_journal_path();
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let record = NeighborJournalRecord {
-        interface_name: iface.to_string(),
-        ip,
-    };
-    let data = serde_json::to_string_pretty(&vec![record]).map_err(|e| e.to_string())?;
+    let mut records = read_neighbor_journal();
+    if !records
+        .iter()
+        .any(|r| r.interface_name == iface && r.ip == ip)
+    {
+        records.push(NeighborJournalRecord {
+            interface_name: iface.to_string(),
+            ip,
+        });
+    }
+    let data = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
     let temp_path = path.with_extension("tmp");
     let mut file = std::fs::File::create(&temp_path).map_err(|e| e.to_string())?;
     use std::io::Write;
     file.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
     file.sync_all().map_err(|e| e.to_string())?;
     std::fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn remove_neighbor_pin_journal(iface: &str, ip: Ipv4Addr) -> Result<(), String> {
+    let path = neighbor_journal_path();
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut records = read_neighbor_journal();
+    let initial_len = records.len();
+    records.retain(|r| !(r.interface_name == iface && r.ip == ip));
+    if records.is_empty() {
+        clear_neighbor_journal();
+    } else if records.len() < initial_len {
+        let data = serde_json::to_string_pretty(&records).map_err(|e| e.to_string())?;
+        let temp_path = path.with_extension("tmp");
+        let mut file = std::fs::File::create(&temp_path).map_err(|e| e.to_string())?;
+        use std::io::Write;
+        file.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        std::fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 

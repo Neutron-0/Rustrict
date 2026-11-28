@@ -1,49 +1,41 @@
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        FromRequestParts, Query, State,
+        FromRequestParts, State,
     },
     http::{request::Parts, HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use serde::Deserialize;
 use std::sync::Arc;
 use tokio::sync::broadcast::error::RecvError;
 
 use crate::server::event_bus::EngineEvent;
 use crate::server::routes::AppState;
 
-#[derive(Deserialize, Default)]
-pub struct WsAuthQuery {
-    pub token: Option<String>,
-}
-
 pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Query(query): Query<WsAuthQuery>,
     mut parts: Parts,
 ) -> Result<axum::response::Response, StatusCode> {
     // 1. Origin check to prevent Cross-Site WebSocket Hijacking (CSWSH)
     if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
         if let Ok(origin_str) = origin.to_str() {
-            let stripped = origin_str
-                .trim_start_matches("http://")
-                .trim_start_matches("https://");
-            if !stripped.starts_with("127.0.0.1") && !stripped.starts_with("localhost") {
+            if !crate::server::routes::is_valid_local_origin(origin_str) {
                 return Err(StatusCode::FORBIDDEN);
             }
+        } else {
+            return Err(StatusCode::FORBIDDEN);
         }
     }
 
     // 2. Mandatory authentication check when auth_token is configured
+    // Enforces Bearer token exclusively in Authorization header (no query-string token leaks)
     if let Some(ref expected) = state.auth_token {
         let auth_header = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
             .and_then(|h| h.strip_prefix("Bearer ").map(str::trim));
-        let token = auth_header.or(query.token.as_deref());
-        match token {
+        match auth_header {
             Some(t) if crate::server::routes::constant_time_eq_str(t, expected) => {}
             _ => return Err(StatusCode::UNAUTHORIZED),
         }

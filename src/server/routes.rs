@@ -31,6 +31,27 @@ pub struct StatusResponse {
     pub router_attached: bool,
 }
 
+/// Validates that an origin header strictly targets localhost or loopback, preventing CSWSH and CORS spoofing.
+pub fn is_valid_local_origin(origin_str: &str) -> bool {
+    let trimmed = origin_str.trim();
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("http://") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        rest
+    } else {
+        return false;
+    };
+
+    let host = without_scheme
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+}
+
 pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     use subtle::ConstantTimeEq;
     if a.len() != b.len() {
@@ -54,10 +75,10 @@ pub async fn get_status(
             router_attached: state.router_engine.is_some(),
         })
     } else {
-        // Unauthenticated health check exposes zero operational details
+        // Unauthenticated health check exposes zero operational details or version info
         Json(StatusResponse {
             status: "online",
-            version: env!("CARGO_PKG_VERSION"),
+            version: "",
             host_count: 0,
             event_subscribers: 0,
             router_attached: false,
@@ -228,11 +249,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(tower_http::cors::AllowOrigin::predicate(
             |origin: &axum::http::HeaderValue, _| {
-                if let Ok(s) = origin.to_str() {
-                    s.starts_with("http://127.0.0.1") || s.starts_with("http://localhost")
-                } else {
-                    false
-                }
+                origin.to_str().map(is_valid_local_origin).unwrap_or(false)
             },
         ))
         .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
