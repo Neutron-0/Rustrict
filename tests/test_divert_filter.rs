@@ -4,8 +4,8 @@ use std::net::Ipv4Addr;
 
 #[test]
 fn test_build_target_filter_spec() {
-    // 1. Empty slice yields global pass-through "true"
-    assert_eq!(build_target_filter(&[]), "true");
+    // 1. Empty slice yields no-match "false" (prevents intercepting unrelated host traffic)
+    assert_eq!(build_target_filter(&[]), "false");
 
     // 2. Single target yields scoped bidirectional filter
     let ip1 = Ipv4Addr::new(192, 168, 1, 10);
@@ -75,8 +75,5 @@ fn test_limiter_dynamic_filter_reloading_and_scoping() {
     // Unlimit Target 2
     limiter.unlimit(&ip2);
     let f4 = last_opened_filter().expect("Filter 4 recorded");
-    assert_eq!(
-        f4, "true",
-        "Empty targets must revert to pass-through 'true'"
-    );
+    assert_eq!(f4, "false", "Empty targets must revert to no-match 'false'");
 }

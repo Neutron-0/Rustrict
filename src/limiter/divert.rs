@@ -52,7 +52,7 @@ pub fn last_opened_filter() -> Option<String> {
 /// Prevents global system-wide diversion of unrelated Hyper-V, VPN, or ICS traffic.
 pub fn build_target_filter(ips: &[Ipv4Addr]) -> String {
     if ips.is_empty() {
-        "true".to_string()
+        "false".to_string()
     } else {
         let clauses: Vec<String> = ips
             .iter()
@@ -288,7 +288,7 @@ impl TrafficLimiter {
                 close_fn(h.0);
             }
         }
-        *LAST_OPENED_FILTER.lock() = Some("true".to_string());
+        *LAST_OPENED_FILTER.lock() = Some("false".to_string());
     }
 
     fn start_worker(&self) {
