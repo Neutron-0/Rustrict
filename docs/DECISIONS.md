@@ -22,6 +22,15 @@
 ## D4: License & Third-Party Notices
 - **Decision:** Preserve repository license terms while adding comprehensive `THIRD_PARTY_NOTICES.md` covering the LGPL-3.0 WinDivert binary distribution requirements and Npcap terms.
 
+## D5: Router Emulation Matrix & Single-Machine Emulation Boundary
+- **Decision:** All router provider unit and integration tests run against hermetic, deterministic in-memory mock emulators (`tests/support/router_emulator`). Real physical production router hardware tests (Fritz!Box, MikroTik, UniFi, OpenWrt) require explicit network access and authentication. In router-lab mode, `mock` provider is strictly prohibited from recording simulated results as physical validation.
+- **Rationale:** Ensures hermetic, zero-side-effect testability in CI and air-gapped environments while preventing simulated artifacts from being falsely presented as hardware-verified evidence.
+
+## D6: IPv4 and IPv6 Traffic Boundary
+- **Decision:** Rustrict's traffic shaping, rate-limiting, and packet diversion engines strictly target IPv4 layer 2/3 traffic. IPv6 traffic (`version != 4`) and short raw frames (< 20 bytes) are explicitly passed through unchanged without packet drops or corruption.
+- **Rationale:** Prevents unintended disruption to dual-stack host communications while scoping enforcement strictly to the IPv4 address space managed by the local operator. Dual-stack networks must deploy router-level IPv6 policies for complete network-wide enforcement.
+
 ## Target Platform & Privilege Model
 - **Platform:** Windows 10 and Windows 11 (x86_64).
+- **MSRV:** Rust 1.88.0.
 - **Privilege Model:** Elevated Administrator context is required for packet capture/injection, WinDivert driver management, and Netsh interface neighbor pinning.

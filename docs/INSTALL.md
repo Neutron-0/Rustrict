@@ -72,7 +72,7 @@ This prints the installed version, official GitHub Releases link, and upgrade co
 ## Method 3: Building from Source
 
 ### Prerequisites:
-1. **Rust Toolchain**: Rust 1.75+ (or 1.88.0 MSRV). Install via [rustup.rs](https://rustup.rs/).
+1. **Rust Toolchain**: Rust 1.88.0 MSRV. Install via [rustup.rs](https://rustup.rs/).
 2. **Npcap**: Download and install from [npcap.com](https://npcap.com/).
    - ⚠️ **CRITICAL:** Check the box **"Install Npcap in WinPcap API-compatible Mode"** during setup.
 3. **C++ Build Tools**: Visual Studio MSVC toolchain (`x64 Native Tools Command Prompt`).
