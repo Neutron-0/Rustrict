@@ -120,6 +120,10 @@ impl UnifiTransport for HttpUnifiTransport {
             semantics,
             path,
             |_attempt| {
+                let safe_url =
+                    crate::gateway::admin::curl_util::escape_curl_config_value(&full_url)?;
+                let safe_method =
+                    crate::gateway::admin::curl_util::escape_curl_config_value(method)?;
                 let mut curl_cfg = format!(
                     "url = \"{}\"\n\
                      request = \"{}\"\n\
@@ -127,13 +131,15 @@ impl UnifiTransport for HttpUnifiTransport {
                      max-time = {}\n\
                      silent\n\
                      show-error\n",
-                    full_url,
-                    method,
+                    safe_url,
+                    safe_method,
                     self.connect_timeout.as_secs()
                 );
 
                 if let Some(cookie) = self.session_cookie.read().as_ref() {
-                    curl_cfg.push_str(&format!("cookie = \"{}\"\n", cookie));
+                    let safe_cookie =
+                        crate::gateway::admin::curl_util::escape_curl_config_value(cookie)?;
+                    curl_cfg.push_str(&format!("cookie = \"{}\"\n", safe_cookie));
                 }
 
                 // Support direct API Key header if username is "api-key" or password is provided
@@ -141,15 +147,18 @@ impl UnifiTransport for HttpUnifiTransport {
                     if creds.username.eq_ignore_ascii_case("api-key")
                         || creds.username.eq_ignore_ascii_case("apikey")
                     {
-                        curl_cfg.push_str(&format!(
-                            "header = \"X-API-KEY: {}\"\n",
-                            creds.password.expose().replace('\"', "\\\"")
-                        ));
+                        let safe_key = crate::gateway::admin::curl_util::escape_curl_config_value(
+                            creds.password.expose(),
+                        )?;
+                        curl_cfg.push_str(&format!("header = \"X-API-KEY: {}\"\n", safe_key));
                     }
                 }
 
                 if let Some(ca) = &self.ca_cert_path {
-                    curl_cfg.push_str(&format!("cacert = \"{}\"\n", ca.display()));
+                    let safe_ca = crate::gateway::admin::curl_util::escape_curl_config_value(
+                        &ca.to_string_lossy(),
+                    )?;
+                    curl_cfg.push_str(&format!("cacert = \"{}\"\n", safe_ca));
                 }
 
                 let curl_bin = crate::gateway::admin::curl_util::find_curl()?;
@@ -556,7 +565,15 @@ impl UnifiAdminProvider {
     }
 
     pub fn set_site(&self, site: impl Into<String>) {
-        *self.site.write() = site.into();
+        let s = site.into();
+        if s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && !s.is_empty()
+        {
+            *self.site.write() = s;
+        } else {
+            *self.site.write() = "default".to_string();
+        }
     }
 
     pub fn set_force_timeout(&self, timeout: bool) {

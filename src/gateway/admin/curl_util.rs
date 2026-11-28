@@ -127,9 +127,6 @@ impl AutoCleanFile {
                 ))
             })?;
 
-        #[cfg(windows)]
-        let _ = crate::platform::ensure_secure_dacl(&path);
-
         file.write_all(content).map_err(|e| {
             AdminError::CommunicationError(format!(
                 "Failed to write payload to temporary file: {}",
@@ -139,6 +136,10 @@ impl AutoCleanFile {
         file.flush().map_err(|e| {
             AdminError::CommunicationError(format!("Failed to flush temporary payload file: {}", e))
         })?;
+        drop(file);
+
+        #[cfg(windows)]
+        let _ = crate::platform::ensure_secure_dacl(&path);
 
         Ok(Self { path })
     }
