@@ -53,6 +53,47 @@ fn test_bitrate_parsing() {
     let rate_g = BitRate::from_str_custom("1gbit").unwrap();
     assert_eq!(rate_g.0, 1_000_000_000);
     assert_eq!(rate_g.to_string(), "1.0gbit");
+
+    assert!(BitRate::from_str_custom("0").is_err());
+    assert!(BitRate::from_str_custom("0kbit").is_err());
+}
+
+#[test]
+fn test_token_bucket_low_rates_no_packet_loss() {
+    use rustrict::limiter::TokenResult;
+
+    // Full 1500-byte Ethernet frame with 38 bytes framing overhead = 12,304 bits
+    let frame_bits = (1500 + 38) * 8; // 12,304 bits
+
+    // Rates: 50kbit, 100kbit, 200kbit
+    for &rate in &[50_000u64, 100_000u64, 200_000u64] {
+        let mut bucket = TokenBucket::new(rate, Some(frame_bits * 2));
+        // First frame consumes initial burst capacity immediately
+        assert_eq!(bucket.consume_or_wait(frame_bits), TokenResult::Immediate);
+
+        // Exhaust remaining burst capacity
+        let _ = bucket.consume_or_wait(frame_bits);
+
+        // Next frame must be DELAYED/PACED smoothly, NEVER DROPPED!
+        let res = bucket.consume_or_wait(frame_bits);
+        match res {
+            TokenResult::Delay(d) => {
+                let expected_wait = (frame_bits as f64) / (rate as f64);
+                let actual_wait = d.as_secs_f64();
+                assert!(
+                    (actual_wait - expected_wait).abs() < 0.05,
+                    "Wait time mismatch for rate {}: expected {}, got {}",
+                    rate,
+                    expected_wait,
+                    actual_wait
+                );
+            }
+            other => panic!(
+                "Rate {} dropped packet instead of pacing: {:?}",
+                rate, other
+            ),
+        }
+    }
 }
 
 #[test]

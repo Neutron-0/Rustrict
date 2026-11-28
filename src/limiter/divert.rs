@@ -37,12 +37,33 @@ pub struct WinDivertHandle(pub *mut std::ffi::c_void);
 unsafe impl Send for WinDivertHandle {}
 unsafe impl Sync for WinDivertHandle {}
 
+pub static QUEUE_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub fn queue_drop_count() -> u64 {
+    QUEUE_DROP_COUNT.load(Ordering::SeqCst)
+}
+
+/// Constructs a targeted WinDivert filter expression matching only managed targets.
+/// Prevents global system-wide diversion of unrelated Hyper-V, VPN, or ICS traffic.
+pub fn build_target_filter(ips: &[Ipv4Addr]) -> String {
+    if ips.is_empty() {
+        "true".to_string()
+    } else {
+        let clauses: Vec<String> = ips
+            .iter()
+            .map(|ip| format!("(ip.SrcAddr == {} or ip.DstAddr == {})", ip, ip))
+            .collect();
+        clauses.join(" or ")
+    }
+}
+
 #[derive(Clone)]
 pub struct TrafficLimiter {
     rules: Arc<RwLock<HashMap<Ipv4Addr, HostLimitRule>>>,
     fault_profiles: Arc<RwLock<HashMap<Ipv4Addr, FaultProfile>>>,
     has_faults: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    dry_run: Arc<AtomicBool>,
     active_handle: Arc<parking_lot::Mutex<Option<(WinDivertHandle, WinDivertCloseFn)>>>,
     flow_tracker: Arc<RwLock<FlowTracker>>,
     meter: Arc<crate::monitor::BandwidthMeter>,
@@ -62,10 +83,48 @@ impl TrafficLimiter {
             fault_profiles: Arc::new(RwLock::new(HashMap::new())),
             has_faults: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
+            dry_run: Arc::new(AtomicBool::new(false)),
             active_handle: Arc::new(parking_lot::Mutex::new(None)),
             flow_tracker: Arc::new(RwLock::new(FlowTracker::new(120))),
             meter: Arc::new(crate::monitor::BandwidthMeter::new()),
             owner_token: Arc::new(()),
+        }
+    }
+
+    pub fn set_dry_run_for_testing(&self, dry: bool) {
+        self.dry_run.store(dry, Ordering::SeqCst);
+    }
+
+    pub fn ensure_started(&self) -> Result<(), String> {
+        if self.dry_run.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if self.running.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+
+        let status = crate::platform::check_environment();
+        if !status.windivert_available {
+            return Err(format!(
+                "WinDivert packet filtering driver is unavailable: {}",
+                status.windivert_details
+            ));
+        }
+
+        self.start_worker();
+        for _ in 0..15 {
+            if self.active_handle.lock().is_some() {
+                return Ok(());
+            }
+            if !self.running.load(Ordering::SeqCst) {
+                return Err("WinDivert kernel handle could not be opened".into());
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        if self.running.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err("WinDivert kernel filter initialization timed out".into())
         }
     }
 
@@ -76,7 +135,8 @@ impl TrafficLimiter {
 
     /// Observes a raw IPv4 packet slice and updates the 5-tuple stateful flow table.
     pub fn observe_packet(&self, pkt: &[u8]) {
-        observe_ipv4_slice(pkt, &self.flow_tracker);
+        let managed_ips: Vec<Ipv4Addr> = self.rules.read().keys().copied().collect();
+        observe_ipv4_slice(pkt, &self.flow_tracker, &managed_ips);
     }
 
     /// Returns a snapshot of currently tracked active 5-tuple flows.
@@ -84,7 +144,9 @@ impl TrafficLimiter {
         self.flow_tracker.read().active_flows()
     }
 
-    pub fn limit(&self, ip: Ipv4Addr, direction: Direction, rate: BitRate) {
+    pub fn limit(&self, ip: Ipv4Addr, direction: Direction, rate: BitRate) -> Result<(), String> {
+        self.ensure_started()?;
+
         let ul_bucket = if direction.includes_outgoing() {
             Some(Arc::new(SharedTokenBucket::new(rate.0, None)))
         } else {
@@ -107,10 +169,12 @@ impl TrafficLimiter {
 
         self.rules.write().insert(ip, rule);
         LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
-        self.start_worker();
+        Ok(())
     }
 
-    pub fn block(&self, ip: Ipv4Addr, direction: Direction) {
+    pub fn block(&self, ip: Ipv4Addr, direction: Direction) -> Result<(), String> {
+        self.ensure_started()?;
+
         let rule = HostLimitRule {
             direction,
             rate: None,
@@ -121,7 +185,7 @@ impl TrafficLimiter {
 
         self.rules.write().insert(ip, rule);
         LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
-        self.start_worker();
+        Ok(())
     }
 
     pub fn unlimit(&self, ip: &Ipv4Addr) {
@@ -192,7 +256,7 @@ impl TrafficLimiter {
     }
 }
 
-fn observe_ipv4_slice(pkt: &[u8], tracker: &RwLock<FlowTracker>) {
+fn observe_ipv4_slice(pkt: &[u8], tracker: &RwLock<FlowTracker>, managed_ips: &[Ipv4Addr]) {
     if pkt.len() < 20 || ((pkt[0] >> 4) & 0x0f) != 4 {
         return;
     }
@@ -218,22 +282,31 @@ fn observe_ipv4_slice(pkt: &[u8], tracker: &RwLock<FlowTracker>) {
         dst_port,
         proto,
     };
-    static CACHED_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
-    static PKT_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let count = PKT_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let now_unix = if (count & 0xFF) == 0 || CACHED_EPOCH_SECS.load(Ordering::Relaxed) == 0 {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        CACHED_EPOCH_SECS.store(ts, Ordering::Relaxed);
-        ts
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    // Derive genuine flow direction:
+    // If destination is a managed target and source is external, this is Inbound (Rx for target).
+    let direction = if managed_ips.contains(&dst_ip) && !managed_ips.contains(&src_ip) {
+        FlowDirection::Inbound
     } else {
-        CACHED_EPOCH_SECS.load(Ordering::Relaxed)
+        FlowDirection::Outbound
     };
+
     tracker
         .write()
-        .record_packet(&key, pkt.len() as u64, FlowDirection::Outbound, now_unix);
+        .record_packet(&key, pkt.len() as u64, direction, now_unix);
+
+    // Wire live DNS dissection on UDP 53 packets
+    if proto == 17 && (src_port == 53 || dst_port == 53) && pkt.len() >= ihl + 8 {
+        let udp_payload = &pkt[ihl + 8..];
+        if let Some(query) = crate::monitor::dns_dissector::DnsDissector::parse_query(udp_payload) {
+            let engine = crate::defense::DnsAnomalyEngine::new(4.0, 50);
+            let _ = engine.evaluate_domain(&query.qname);
+        }
+    }
 }
 
 impl Drop for TrafficLimiter {
@@ -285,32 +358,16 @@ fn run_windivert_loop(
         p_addr: *const u8,
     ) -> i32;
 
-    // Dynamically load WinDivert.dll or WinDivert64.dll from exe dir or PATH
-    let mut h_module = std::ptr::null_mut();
-    let mut candidate_paths = vec!["WinDivert.dll".to_string(), "WinDivert64.dll".to_string()];
-
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            candidate_paths.push(parent.join("WinDivert.dll").to_string_lossy().to_string());
-            candidate_paths.push(parent.join("WinDivert64.dll").to_string_lossy().to_string());
-        }
-    }
-
-    for path in &candidate_paths {
-        let dll_name = CString::new(path.as_str()).unwrap();
-        let handle = unsafe {
-            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(dll_name.as_ptr() as *const u8)
-        };
-        if !handle.is_null() {
-            h_module = handle;
-            break;
-        }
+    // Dynamically load WinDivert.dll or WinDivert64.dll safely from exe dir or System32 (never CWD)
+    let mut h_module = crate::platform::load_safe_system_or_app_dll("WinDivert64.dll");
+    if h_module.is_null() {
+        h_module = crate::platform::load_safe_system_or_app_dll("WinDivert.dll");
     }
 
     if h_module.is_null() {
-        eprintln!("\n[ERR] WinDivert.dll not found in working directory or application path.");
+        eprintln!("\n[ERR] WinDivert.dll / WinDivert64.dll not found in trusted application path.");
         eprintln!(
-            "[ERR] Ensure WinDivert.dll and WinDivert64.sys are placed alongside rustrict.exe.\n"
+            "[ERR] Ensure WinDivert64.dll and WinDivert64.sys are placed alongside rustrict.exe.\n"
         );
         running.store(false, Ordering::SeqCst);
         return;
@@ -374,8 +431,11 @@ fn run_windivert_loop(
     };
 
     // Open WinDivert on forward layer: layer 1 = NETWORK_FORWARD
-    // Using filter "true" captures all forwarded network traffic (IPv4 + IPv6)
-    let filter = CString::new("true").unwrap();
+    // Build scoped target filter to prevent capturing unrelated Hyper-V, VPN, or ICS traffic
+    let initial_ips: Vec<Ipv4Addr> = rules.read().keys().copied().collect();
+    let filter_str = build_target_filter(&initial_ips);
+    let filter =
+        CString::new(filter_str.as_str()).unwrap_or_else(|_| CString::new("true").unwrap());
     let handle = unsafe { open_fn(filter.as_ptr(), 1, 0, 0) };
     if handle.is_null() || handle == -1isize as *mut std::ffi::c_void {
         let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
@@ -395,8 +455,8 @@ fn run_windivert_loop(
     *active_handle.lock() = Some((WinDivertHandle(handle), close_fn));
 
     // Spawn non-blocking background worker for delayed packets so the main receive loop is never stalled.
-    // Bounded channel (512 slots) prevents unbounded memory growth under packet flood.
-    let (delay_tx, delay_rx) = std::sync::mpsc::sync_channel::<DelayedPacket>(512);
+    // Bounded channel (4096 slots) prevents unbounded memory growth while supporting low-rate queues.
+    let (delay_tx, delay_rx) = std::sync::mpsc::sync_channel::<DelayedPacket>(4096);
     let delay_running = Arc::clone(&running);
     let handle_usize = handle as usize;
     let delay_worker = thread::spawn(move || {
@@ -483,7 +543,12 @@ fn run_windivert_loop(
             continue;
         }
 
-        observe_ipv4_slice(&packet_buf[..read_len as usize], &flow_tracker);
+        let managed_ips: Vec<Ipv4Addr> = rules.read().keys().copied().collect();
+        observe_ipv4_slice(
+            &packet_buf[..read_len as usize],
+            &flow_tracker,
+            &managed_ips,
+        );
 
         let src_ip = Ipv4Addr::new(
             packet_buf[12],
@@ -595,12 +660,17 @@ fn run_windivert_loop(
 
         if !total_delay.is_zero() {
             // Offload delayed/paced packet to background queue without blocking the forward loop.
-            // If the pacing queue is full (512 slots), drop to signal congestion naturally.
-            let _ = delay_tx.try_send(DelayedPacket {
-                data: packet_buf[..read_len as usize].to_vec(),
-                addr: addr_buf,
-                send_at: Instant::now() + total_delay,
-            });
+            // If the pacing queue is full (4096 slots), track drop metric to surface buffer pressure.
+            if delay_tx
+                .try_send(DelayedPacket {
+                    data: packet_buf[..read_len as usize].to_vec(),
+                    addr: addr_buf,
+                    send_at: Instant::now() + total_delay,
+                })
+                .is_err()
+            {
+                QUEUE_DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+            }
             continue;
         }
 

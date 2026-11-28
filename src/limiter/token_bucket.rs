@@ -62,10 +62,10 @@ impl TokenBucket {
         } else {
             let deficit = (bits as f64) - self.tokens;
             let wait_secs = deficit / (self.rate_bps as f64);
-            // Allow micro-delay pacing up to 50ms for smooth TCP self-clocking without triggering retransmit timeouts
-            if wait_secs <= 0.050 {
-                // Clamp tokens to zero (non-negative floor); pacing delay amortizes the token deficit
-                self.tokens = 0.0;
+            // Allow queuing delays up to 5.0 seconds before dropping, supporting low rates (50k - 250kbit/s)
+            if wait_secs <= 5.0 {
+                // Debit the tokens for the scheduled transmission
+                self.tokens -= bits as f64;
                 TokenResult::Delay(std::time::Duration::from_secs_f64(wait_secs))
             } else {
                 TokenResult::Drop
