@@ -44,7 +44,7 @@ pub async fn ws_handler(
             .and_then(|h| h.strip_prefix("Bearer ").map(str::trim));
         let token = auth_header.or(query.token.as_deref());
         match token {
-            Some(t) if t == expected => {}
+            Some(t) if crate::server::routes::constant_time_eq_str(t, expected) => {}
             _ => return Err(StatusCode::UNAUTHORIZED),
         }
     }

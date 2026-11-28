@@ -88,10 +88,7 @@ fn run_passive_loop(
 
     type PcapCloseFn = unsafe extern "C" fn(p: *mut std::ffi::c_void);
 
-    let dll_name = CString::new("wpcap.dll").unwrap();
-    let h_module = unsafe {
-        windows_sys::Win32::System::LibraryLoader::LoadLibraryA(dll_name.as_ptr() as *const u8)
-    };
+    let h_module = crate::platform::load_safe_system_or_app_dll("wpcap.dll");
     if h_module.is_null() {
         return;
     }

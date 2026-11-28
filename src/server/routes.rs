@@ -31,15 +31,38 @@ pub struct StatusResponse {
     pub router_attached: bool,
 }
 
-pub async fn get_status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
-    let hosts = state.hosts.read();
-    Json(StatusResponse {
-        status: "online",
-        version: env!("CARGO_PKG_VERSION"),
-        host_count: hosts.len(),
-        event_subscribers: state.event_bus.subscriber_count(),
-        router_attached: state.router_engine.is_some(),
-    })
+pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    if a.len() != b.len() {
+        return false;
+    }
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
+pub async fn get_status(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Json<StatusResponse> {
+    let authed = verify_bearer_auth(&state, &headers).is_ok();
+    if authed {
+        let hosts = state.hosts.read();
+        Json(StatusResponse {
+            status: "online",
+            version: env!("CARGO_PKG_VERSION"),
+            host_count: hosts.len(),
+            event_subscribers: state.event_bus.subscriber_count(),
+            router_attached: state.router_engine.is_some(),
+        })
+    } else {
+        // Unauthenticated health check exposes zero operational details
+        Json(StatusResponse {
+            status: "online",
+            version: env!("CARGO_PKG_VERSION"),
+            host_count: 0,
+            event_subscribers: 0,
+            router_attached: false,
+        })
+    }
 }
 
 fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
@@ -48,7 +71,11 @@ fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Resu
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok());
         match auth {
-            Some(h) if h.starts_with("Bearer ") && h[7..].trim() == expected => Ok(()),
+            Some(h)
+                if h.starts_with("Bearer ") && constant_time_eq_str(h[7..].trim(), expected) =>
+            {
+                Ok(())
+            }
             _ => Err(StatusCode::UNAUTHORIZED),
         }
     } else {

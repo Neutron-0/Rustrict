@@ -23,19 +23,9 @@ fn main() {
         None => return,
     };
 
-    // Potential source locations for WinDivert driver binaries
-    let home = env::var("USERPROFILE").unwrap_or_default();
-    let candidates = vec![
-        PathBuf::from("drivers"),
-        PathBuf::from("target/release"),
-        PathBuf::from(format!(
-            "{home}\\anaconda3\\Lib\\site-packages\\pydivert\\windivert_dll"
-        )),
-        PathBuf::from(format!(
-            "{home}\\AppData\\Roaming\\Python\\Python313\\site-packages\\pydivert\\windivert_dll"
-        )),
-        PathBuf::from("."),
-    ];
+    // Trusted source location for WinDivert driver binaries: dedicated drivers/ repository directory only.
+    // Unsafe CWD (.), Anaconda, and random user-profile search paths are strictly removed to prevent DLL preloading/supply-chain hijacking.
+    let candidates = vec![PathBuf::from("drivers")];
 
     let files_to_copy = [
         ("WinDivert64.dll", "WinDivert.dll"),

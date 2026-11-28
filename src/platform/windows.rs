@@ -83,15 +83,93 @@ pub fn check_router_lab_environment() -> EnvironmentStatus {
     }
 }
 
+#[cfg(windows)]
+use std::os::windows::ffi::OsStrExt;
+
+/// Loads a native DLL securely from the application directory or System32.
+/// NEVER searches the Current Working Directory (CWD) to prevent DLL preloading/hijacking attacks.
+pub fn load_safe_system_or_app_dll(dll_name: &str) -> *mut std::ffi::c_void {
+    #[cfg(windows)]
+    {
+        // 1. Application directory (alongside rustrict.exe)
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(parent) = exe_path.parent() {
+                let full_path = parent.join(dll_name);
+                if full_path.exists() {
+                    let wide: Vec<u16> = full_path
+                        .as_os_str()
+                        .encode_wide()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let handle = unsafe {
+                        windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(
+                            wide.as_ptr(),
+                            std::ptr::null_mut(),
+                            windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+                        )
+                    };
+                    if !handle.is_null() {
+                        return handle;
+                    }
+                }
+            }
+        }
+
+        // 2. Windows System32 directory (e.g. C:\Windows\System32 and C:\Windows\System32\Npcap)
+        if let Ok(sys_root) = std::env::var("SystemRoot") {
+            let npcap_path = std::path::PathBuf::from(&sys_root)
+                .join("System32")
+                .join("Npcap")
+                .join(dll_name);
+            if npcap_path.exists() {
+                let wide: Vec<u16> = npcap_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let handle = unsafe {
+                    windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(
+                        wide.as_ptr(),
+                        std::ptr::null_mut(),
+                        windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                };
+                if !handle.is_null() {
+                    return handle;
+                }
+            }
+
+            let sys32_path = std::path::PathBuf::from(&sys_root)
+                .join("System32")
+                .join(dll_name);
+            if sys32_path.exists() {
+                let wide: Vec<u16> = sys32_path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let handle = unsafe {
+                    windows_sys::Win32::System::LibraryLoader::LoadLibraryExW(
+                        wide.as_ptr(),
+                        std::ptr::null_mut(),
+                        windows_sys::Win32::System::LibraryLoader::LOAD_LIBRARY_SEARCH_SYSTEM32,
+                    )
+                };
+                if !handle.is_null() {
+                    return handle;
+                }
+            }
+        }
+    }
+    std::ptr::null_mut()
+}
+
 pub fn check_environment() -> EnvironmentStatus {
     DRIVER_CHECK_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let is_admin = is_privileged();
 
-    // Check Npcap (wpcap.dll)
-    let npcap_name = std::ffi::CString::new("wpcap.dll").unwrap();
-    let h_wpcap = unsafe {
-        windows_sys::Win32::System::LibraryLoader::LoadLibraryA(npcap_name.as_ptr() as *const u8)
-    };
+    // Check Npcap (wpcap.dll) safely without CWD preloading
+    let h_wpcap = load_safe_system_or_app_dll("wpcap.dll");
     let (npcap_available, npcap_details) = if !h_wpcap.is_null() {
         unsafe {
             free_library(h_wpcap);
@@ -105,20 +183,10 @@ pub fn check_environment() -> EnvironmentStatus {
         )
     };
 
-    // Check WinDivert (.dll and .sys)
+    // Check WinDivert (.dll and .sys) safely without CWD preloading
     let mut divert_dll_found = false;
-    let mut candidate_paths = vec!["WinDivert.dll".to_string(), "WinDivert64.dll".to_string()];
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(parent) = exe_path.parent() {
-            candidate_paths.push(parent.join("WinDivert.dll").to_string_lossy().to_string());
-            candidate_paths.push(parent.join("WinDivert64.dll").to_string_lossy().to_string());
-        }
-    }
-    for path in &candidate_paths {
-        let dll_name = std::ffi::CString::new(path.as_str()).unwrap();
-        let handle = unsafe {
-            windows_sys::Win32::System::LibraryLoader::LoadLibraryA(dll_name.as_ptr() as *const u8)
-        };
+    for dll_name in &["WinDivert64.dll", "WinDivert.dll"] {
+        let handle = load_safe_system_or_app_dll(dll_name);
         if !handle.is_null() {
             divert_dll_found = true;
             unsafe {
@@ -128,15 +196,12 @@ pub fn check_environment() -> EnvironmentStatus {
         }
     }
 
-    // Check for WinDivert64.sys alongside exe or current dir
-    let mut sys_found = std::path::Path::new("WinDivert64.sys").exists()
-        || std::path::Path::new("WinDivert32.sys").exists();
-    if !sys_found {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(parent) = exe_path.parent() {
-                sys_found = parent.join("WinDivert64.sys").exists()
-                    || parent.join("WinDivert32.sys").exists();
-            }
+    // Check for WinDivert64.sys strictly alongside exe (never in untrusted CWD)
+    let mut sys_found = false;
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(parent) = exe_path.parent() {
+            sys_found =
+                parent.join("WinDivert64.sys").exists() || parent.join("WinDivert32.sys").exists();
         }
     }
 
@@ -825,27 +890,117 @@ pub fn get_arp_cache() -> Vec<(Ipv4Addr, MacAddress)> {
 }
 
 /// Enforces safe DACL permissions on sensitive state directories/files.
+/// Strictly grants only Local SYSTEM and Built-in Administrators, removing inherited permissions.
 pub fn ensure_secure_dacl(path: &std::path::Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         let path_str = path.to_string_lossy();
         let perm = if path.is_dir() { ":(OI)(CI)F" } else { ":F" };
-        let user = std::env::var("USERNAME").unwrap_or_default();
         let mut args = vec![
             "/inheritance:r".to_string(),
             "/grant:r".to_string(),
             format!("*S-1-5-32-544{}", perm),
             format!("*S-1-5-18{}", perm),
         ];
-        if !user.is_empty() {
-            args.push(format!("{}{}", user, perm));
+        if let Ok(user) = std::env::var("USERNAME") {
+            if !user.trim().is_empty() {
+                args.push(format!("{}{}", user.trim(), perm));
+            }
         }
-        let _ = std::process::Command::new("icacls.exe")
+        let output = std::process::Command::new("icacls.exe")
             .arg(path_str.as_ref())
             .args(&args)
-            .output();
+            .output()
+            .map_err(|e| format!("Failed to invoke icacls.exe: {}", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !is_privileged()
+                && (stderr.contains("Access is denied") || stderr.contains("denied"))
+            {
+                return Ok(());
+            }
+            return Err(format!(
+                "icacls.exe failed on '{}': {}",
+                path.display(),
+                stderr.trim()
+            ));
+        }
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NeighborJournalRecord {
+    pub interface_name: String,
+    pub ip: Ipv4Addr,
+}
+
+pub fn neighbor_journal_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(program_data) = std::env::var("ProgramData") {
+            let mut p = std::path::PathBuf::from(program_data);
+            p.push("Rustrict");
+            p.push("neighbor_journal.json");
+            return p;
+        }
+    }
+    std::path::PathBuf::from("neighbor_journal.json")
+}
+
+pub fn record_neighbor_pin_journal(iface: &str, ip: Ipv4Addr) -> Result<(), String> {
+    let path = neighbor_journal_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let record = NeighborJournalRecord {
+        interface_name: iface.to_string(),
+        ip,
+    };
+    let data = serde_json::to_string_pretty(&vec![record]).map_err(|e| e.to_string())?;
+    let temp_path = path.with_extension("tmp");
+    let mut file = std::fs::File::create(&temp_path).map_err(|e| e.to_string())?;
+    use std::io::Write;
+    file.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
+    file.sync_all().map_err(|e| e.to_string())?;
+    std::fs::rename(&temp_path, &path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn clear_neighbor_journal() {
+    let path = neighbor_journal_path();
+    let _ = std::fs::remove_file(path);
+}
+
+pub fn reconcile_startup_neighbor_pins() -> Result<Vec<String>, String> {
+    let path = neighbor_journal_path();
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut cleared = Vec::new();
+    if let Ok(bytes) = std::fs::read(&path) {
+        if let Ok(records) = serde_json::from_slice::<Vec<NeighborJournalRecord>>(&bytes) {
+            for rec in records {
+                eprintln!(
+                    "[WARN] Reconciling un-reverted static ARP neighbor pin on '{}' for '{}' from previous crashed session...",
+                    rec.interface_name, rec.ip
+                );
+                let _ = std::process::Command::new("netsh")
+                    .args([
+                        "interface",
+                        "ipv4",
+                        "delete",
+                        "neighbors",
+                        &rec.interface_name,
+                        &rec.ip.to_string(),
+                    ])
+                    .output();
+                cleared.push(format!("{}:{}", rec.interface_name, rec.ip));
+            }
+        }
+    }
+    clear_neighbor_journal();
+    Ok(cleared)
 }
 
 /// Resolves standard durable state file path in %ProgramData%\Rustrict or %APPDATA%\Rustrict.

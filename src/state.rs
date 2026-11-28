@@ -54,31 +54,27 @@ fn get_or_create_hmac_key() -> Result<Vec<u8>, String> {
                 }
             }
         }
-    }
-
-    // Generate fresh 32-byte key using system entropy
-    let mut key = vec![0u8; 32];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let pid = std::process::id();
-    for (i, byte) in key.iter_mut().enumerate() {
-        *byte = ((now >> (i * 3 % 64)) as u8)
-            ^ ((pid >> (i % 16)) as u8)
-            ^ ((i as u8).wrapping_mul(37).wrapping_add(11));
-    }
-
-    if let Ok(encrypted) = dpapi_encrypt(&key) {
-        if let Some(parent) = key_path.parent() {
-            let _ = fs::create_dir_all(parent);
-            #[cfg(windows)]
-            let _ = crate::platform::ensure_secure_dacl(parent);
+        if state_path.exists() {
+            return Err("Existing state HMAC key exists but could not be decrypted via DPAPI. Refusing to overwrite to prevent state invalidation.".to_string());
         }
-        let _ = fs::write(&key_path, encrypted);
-        #[cfg(windows)]
-        let _ = crate::platform::ensure_secure_dacl(&key_path);
     }
+
+    // Generate fresh 32-byte key using CSPRNG
+    let mut key = vec![0u8; 32];
+    getrandom::getrandom(&mut key)
+        .map_err(|e| format!("CSPRNG error generating HMAC key: {}", e))?;
+
+    let encrypted = dpapi_encrypt(&key).map_err(|e| format!("DPAPI encryption failed: {}", e))?;
+    if let Some(parent) = key_path.parent() {
+        let _ = fs::create_dir_all(parent);
+        #[cfg(windows)]
+        let _ = crate::platform::ensure_secure_dacl(parent);
+    }
+    crate::resilience::atomic_write_file(&key_path, &encrypted)
+        .map_err(|e| format!("Failed to write HMAC key file: {}", e))?;
+    #[cfg(windows)]
+    let _ = crate::platform::ensure_secure_dacl(&key_path);
+
     Ok(key)
 }
 
@@ -198,15 +194,8 @@ impl PersistentState {
             }
         }
 
-        // 2. Migration fallback: parse legacy unsigned state
-        if let Ok(legacy_state) = serde_json::from_str::<PersistentState>(&content) {
-            // Re-save into signed envelope format seamlessly
-            let _ = legacy_state.save();
-            return legacy_state;
-        }
-
-        // 3. Corrupt state file
-        eprintln!("[WARN] State file is corrupt or invalid JSON. Backing up and resetting.");
+        // Unauthenticated or unsigned files are rejected and quarantined (Defect 5 remediation)
+        eprintln!("[SECURITY] State file lacks valid cryptographic signature or is corrupt. Quarantining file.");
         backup_bad_file(&path);
         PersistentState::default()
     }
@@ -233,8 +222,13 @@ impl PersistentState {
         let envelope_json = serde_json::to_string_pretty(&envelope)
             .map_err(|e| format!("Envelope serialization error: {}", e))?;
 
-        fs::write(&path, envelope_json)
-            .map_err(|e| format!("Failed to write state file {}: {}", path.display(), e))?;
+        crate::resilience::atomic_write_file(&path, envelope_json.as_bytes()).map_err(|e| {
+            format!(
+                "Failed to atomically write state file {}: {}",
+                path.display(),
+                e
+            )
+        })?;
 
         #[cfg(windows)]
         let _ = crate::platform::ensure_secure_dacl(&path);
