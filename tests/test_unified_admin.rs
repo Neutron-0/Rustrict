@@ -586,3 +586,39 @@ fn test_read_only_diagnostics_and_inventory_perform_zero_mutations() {
         "No active policies should be persisted by read-only operations"
     );
 }
+
+#[test]
+fn test_lockout_prevention_when_management_plane_not_safe() {
+    use rustrict::gateway::admin::{PolicyExecutionEngine, PolicyStore};
+
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let registry = Arc::new(RouterRegistry::new(gateway_ip));
+    let mock = Arc::new(MockRouterAdminProvider::new(gateway_ip));
+    // Simulate provider where management plane safety cannot be verified
+    mock.management_plane_safe
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    registry
+        .connect("mock", mock.clone(), "internal://mock-safety")
+        .expect("Connect mock succeeds");
+
+    let store = Arc::new(PolicyStore::in_memory());
+    let engine = PolicyExecutionEngine::with_store(registry.clone(), store.clone());
+
+    let req = OperationPlanRequest::new(
+        PolicyScope::NetworkWide,
+        PolicyDuration::Indefinite,
+        PolicyPersistence::VolatileSession,
+    );
+
+    let result = engine.apply_policy(&req);
+    match result {
+        Err(AdminError::LockoutPrevented(msg)) => {
+            assert!(
+                msg.contains("management plane safety could not be proven"),
+                "Lockout message expected: {}",
+                msg
+            );
+        }
+        other => panic!("Expected LockoutPrevented error, got {:?}", other),
+    }
+}

@@ -231,6 +231,13 @@ impl AvmTransport for HttpAvmTransport {
                     action, service_urn, args_xml, action
                 );
 
+                let safe_url =
+                    crate::gateway::admin::curl_util::escape_curl_config_value(full_control_url)?;
+                let safe_service_urn =
+                    crate::gateway::admin::curl_util::escape_curl_config_value(service_urn)?;
+                let safe_action =
+                    crate::gateway::admin::curl_util::escape_curl_config_value(action)?;
+
                 let mut curl_cfg = format!(
                     "url = \"{}\"\n\
                      request = \"POST\"\n\
@@ -240,22 +247,27 @@ impl AvmTransport for HttpAvmTransport {
                      max-time = {}\n\
                      silent\n\
                      show-error\n",
-                    full_control_url,
-                    service_urn,
-                    action,
+                    safe_url,
+                    safe_service_urn,
+                    safe_action,
                     self.connect_timeout.as_secs()
                 );
 
                 if let Some(creds) = credentials {
-                    curl_cfg.push_str(&format!(
-                        "user = \"{}:{}\"\n",
-                        creds.username.replace('\"', "\\\""),
-                        creds.password.expose().replace('\"', "\\\"")
-                    ));
+                    let safe_user = crate::gateway::admin::curl_util::escape_curl_config_value(
+                        &creds.username,
+                    )?;
+                    let safe_pass = crate::gateway::admin::curl_util::escape_curl_config_value(
+                        creds.password.expose(),
+                    )?;
+                    curl_cfg.push_str(&format!("user = \"{}:{}\"\n", safe_user, safe_pass));
                 }
 
                 if let Some(ca) = &self.ca_cert_path {
-                    curl_cfg.push_str(&format!("cacert = \"{}\"\n", ca.display()));
+                    let safe_ca = crate::gateway::admin::curl_util::escape_curl_config_value(
+                        &ca.to_string_lossy(),
+                    )?;
+                    curl_cfg.push_str(&format!("cacert = \"{}\"\n", safe_ca));
                 }
 
                 let curl_bin = crate::gateway::admin::curl_util::find_curl()?;

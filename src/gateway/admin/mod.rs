@@ -24,8 +24,8 @@ pub use avm::{
 };
 pub use capabilities::{CapabilityClassification, RouterCapabilityMatrix};
 pub use credentials::{
-    dpapi_decrypt, dpapi_encrypt, load_protected_credentials, save_protected_credentials,
-    zero_slice, ProtectedBuffer, ProtectedString, RouterCredentials,
+    dpapi_decrypt, dpapi_encrypt, load_protected_credentials, router_credentials_path,
+    save_protected_credentials, zero_slice, ProtectedBuffer, ProtectedString, RouterCredentials,
 };
 pub use curl_util::{execute_with_operation_retry, find_curl, AutoCleanFile};
 pub use diagnostics::{

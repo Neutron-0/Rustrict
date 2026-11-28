@@ -292,6 +292,29 @@ pub fn dpapi_decrypt(ciphertext: &[u8]) -> Result<ProtectedBuffer, AdminError> {
     Ok(buf)
 }
 
+/// Generates the standard secure file path for DPAPI-protected router credentials.
+pub fn router_credentials_path(provider_name: &str, target: &str) -> std::path::PathBuf {
+    let sanitized_provider: String = provider_name
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let sanitized_target: String = target
+        .chars()
+        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
+        .collect();
+    let file_name = format!("{}_{}.dpapi", sanitized_provider, sanitized_target);
+    if let Ok(prog_data) = std::env::var("ProgramData") {
+        std::path::PathBuf::from(prog_data)
+            .join("Rustrict")
+            .join("credentials")
+            .join(file_name)
+    } else {
+        std::path::PathBuf::from(".rustrict")
+            .join("credentials")
+            .join(file_name)
+    }
+}
+
 /// Persists router credentials protected at rest using Windows DPAPI.
 /// The encrypted file can only be decrypted by the current user account on this machine.
 pub fn save_protected_credentials(
@@ -308,13 +331,15 @@ pub fn save_protected_credentials(
     let encrypted = dpapi_encrypt(&raw)?;
     drop(raw);
 
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-
-    fs::write(path, encrypted).map_err(|e| {
-        AdminError::CommunicationError(format!("Failed to write protected credential store: {}", e))
+    crate::resilience::atomic_write_file(path, &encrypted).map_err(|e| {
+        AdminError::CommunicationError(format!(
+            "Failed to atomically write protected credential store: {}",
+            e
+        ))
     })?;
+
+    #[cfg(windows)]
+    let _ = crate::platform::ensure_secure_dacl(path);
 
     Ok(())
 }

@@ -191,6 +191,11 @@ struct ParsedEndpoint {
 }
 
 fn parse_endpoint_url(endpoint: &str) -> Result<ParsedEndpoint, AdminError> {
+    if endpoint.contains('\r') || endpoint.contains('\n') {
+        return Err(AdminError::SecurityViolation(
+            "Endpoint URL contains invalid control characters (CRLF)".into(),
+        ));
+    }
     let clean = endpoint
         .trim_start_matches("http://")
         .trim_start_matches("https://");
