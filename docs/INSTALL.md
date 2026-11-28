@@ -14,7 +14,7 @@ irm https://raw.githubusercontent.com/Neutron-0/Rustrict/main/scripts/install.ps
 
 ### What the Installer Does:
 1. Validates that PowerShell is running with Administrator privileges.
-2. Fetches the latest release archive (`rustrict-v2.0.1-x86_64-pc-windows-msvc.zip`) and its cryptographic checksum manifest (`SHA256SUMS.txt`).
+2. Fetches the latest release archive (`rustrict-v2.0.2-x86_64-pc-windows-msvc.zip`) and its cryptographic checksum manifest (`SHA256SUMS.txt`).
 3. Computes the SHA-256 hash of the downloaded zip and verifies it matches the official manifest.
 4. Extracts `rustrict.exe`, `WinDivert.dll`, and `WinDivert64.sys` to:
    ```text
@@ -57,10 +57,10 @@ This prints the installed version, official GitHub Releases link, and upgrade co
 ## Method 2: Pre-compiled GitHub Release (Manual)
 
 1. Navigate to [GitHub Releases](https://github.com/Neutron-0/Rustrict/releases).
-2. Download `rustrict-v2.0.1-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt`.
+2. Download `rustrict-v2.0.2-x86_64-pc-windows-msvc.zip` and `SHA256SUMS.txt`.
 3. Verify the checksum in PowerShell:
    ```powershell
-   (Get-FileHash .\rustrict-v2.0.1-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
+   (Get-FileHash .\rustrict-v2.0.2-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash
    Get-Content .\SHA256SUMS.txt
    ```
 4. Extract the contents into a directory of your choice (e.g. `C:\Tools\Rustrict`).

@@ -35,6 +35,11 @@ jobs:
       - name: Run Clippy Linter
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Run Security Audit
+        run: |
+          cargo install cargo-audit --locked
+          cargo audit
+
   test:
     name: Test Suite (Stable)
     runs-on: windows-latest
