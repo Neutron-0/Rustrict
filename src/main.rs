@@ -67,6 +67,8 @@ fn print_cli_usage() {
 
 fn main() {
     platform::enable_ansi_support();
+    #[cfg(windows)]
+    let _ = platform::reconcile_startup_neighbor_pins();
 
     // Reconcile un-reverted IPv4 forwarding mutations from previous crashed sessions
     let _ = platform::reconcile_startup_forwarding();
@@ -206,10 +208,20 @@ fn main() {
         let standalone_engine = std::sync::Arc::new(
             rustrict::gateway::admin::PolicyExecutionEngine::new(standalone_registry),
         );
+        let token = std::env::var("RUSTRICT_API_TOKEN").unwrap_or_else(|_| {
+            let mut buf = [0u8; 32];
+            getrandom::getrandom(&mut buf).expect("CSPRNG failed to generate API auth token");
+            buf.iter().map(|b| format!("{:02x}", b)).collect()
+        });
+        println!(
+            "{} API Bearer Auth Token: {}",
+            "[SERVER AUTH]".bright_cyan().bold(),
+            token.bright_yellow().bold()
+        );
         let app_state = std::sync::Arc::new(rustrict::server::AppState {
             event_bus,
             hosts: hosts_state,
-            auth_token: None,
+            auth_token: Some(token),
             router_engine: Some(standalone_engine),
         });
         rt.block_on(async {
@@ -444,11 +456,9 @@ fn main() {
         );
 
         let token = std::env::var("RUSTRICT_API_TOKEN").unwrap_or_else(|_| {
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos();
-            format!("{:032x}", seed)
+            let mut buf = [0u8; 32];
+            getrandom::getrandom(&mut buf).expect("CSPRNG failed to generate API auth token");
+            buf.iter().map(|b| format!("{:02x}", b)).collect()
         });
         println!(
             "{} API Bearer Auth Token: {}",
@@ -474,6 +484,8 @@ fn main() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = platform::cleanup_forwarding();
+        #[cfg(windows)]
+        let _ = platform::reconcile_startup_neighbor_pins();
         default_hook(info);
     }));
 
@@ -484,6 +496,8 @@ fn main() {
         fn drop(&mut self) {
             if self.active {
                 let report = platform::cleanup_forwarding();
+                #[cfg(windows)]
+                let _ = platform::reconcile_startup_neighbor_pins();
                 if !report.is_success() {
                     for (iface_name, err) in &report.failed_interfaces {
                         eprintln!(
