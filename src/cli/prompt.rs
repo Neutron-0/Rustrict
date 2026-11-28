@@ -2511,7 +2511,11 @@ impl RustrictCli {
         for host in &target_hosts {
             match self.spoofer.add(host.clone()) {
                 Ok(()) => {
-                    self.limiter.set_fault(host.ip, profile.clone());
+                    if let Err(e) = self.limiter.set_fault(host.ip, profile.clone()) {
+                        self.spoofer.remove(&host.ip);
+                        failure = Some((host.ip, e));
+                        break;
+                    }
                     activated.push(host.clone());
                 }
                 Err(err) => {
@@ -2966,8 +2970,10 @@ impl RustrictCli {
             "Timestamp/Target", "Severity", "Detector"
         );
         println!("  {}", "-".repeat(88));
-        if self.findings.is_empty() && !is_test {
-            println!("  (No active posture findings recorded. Run 'audit' or 'scan --ports' to evaluate targets.)");
+        let dns_alerts = self.limiter.dns_alerts();
+        let arp_alerts = self.sniffer.arp_alerts();
+        if self.findings.is_empty() && dns_alerts.is_empty() && arp_alerts.is_empty() && !is_test {
+            println!("  (No active posture findings or sensor alerts recorded. Run 'audit' or 'scan --ports' to evaluate targets.)");
         }
         for finding in &self.findings {
             println!(
@@ -2977,6 +2983,47 @@ impl RustrictCli {
                 finding.rule_id,
                 finding.title
             );
+        }
+        for alert in &dns_alerts {
+            let (target, summary) = match alert {
+                crate::defense::DnsAnomalyAlert::HighEntropySubdomain {
+                    domain, entropy, ..
+                } => (
+                    domain.clone(),
+                    format!("High-Entropy Subdomain ({:.2} bits)", entropy),
+                ),
+                crate::defense::DnsAnomalyAlert::ExcessiveLabelLength {
+                    domain, length, ..
+                } => (
+                    domain.clone(),
+                    format!("Excessive DNS Label Length ({} bytes)", length),
+                ),
+            };
+            println!(
+                "  {:<24} {:<10} {:<24} {}",
+                target,
+                "HIGH".yellow().bold(),
+                "DnsAnomalyEngine",
+                summary
+            );
+        }
+        for alert in &arp_alerts {
+            match alert {
+                crate::defense::ArpAlert::ConflictingMacMapping {
+                    ip,
+                    old_mac,
+                    new_mac,
+                } => {
+                    println!(
+                        "  {:<24} {:<10} {:<24} Conflicting MAC mapping detected (was {}, now {})",
+                        ip.to_string(),
+                        "CRITICAL".bright_red().bold(),
+                        "ArpSpoofDetector",
+                        old_mac,
+                        new_mac
+                    );
+                }
+            }
         }
         if is_test {
             let engine = crate::defense::DnsAnomalyEngine::new(4.0, 50);

@@ -25,9 +25,6 @@ fn print_cli_usage() {
     println!("      --blockmode <MODE>      Set block enforcement mode: 'blackhole' (L2 drop, zero host load) or 'mitm' (WinDivert kernel drop)");
     println!("      --server [PORT]         Start REST & WebSocket API bridge (default: 3001) for Web Dashboard");
     println!("      --server-only [PORT]    Run REST & WebSocket API bridge in standalone foreground daemon mode (default: 3001)");
-    println!(
-        "      --tunnel-relay [PORT]   Run authenticated UDP tunnel relay server (default: 51820)"
-    );
     println!("\n{}", "SUBCOMMANDS (READ-ONLY):".bold());
     println!("  nic                         Run 2-second real-time health sampling on the active adapter");
     println!(
@@ -67,11 +64,6 @@ fn print_cli_usage() {
 
 fn main() {
     platform::enable_ansi_support();
-    #[cfg(windows)]
-    let _ = platform::reconcile_startup_neighbor_pins();
-
-    // Reconcile un-reverted IPv4 forwarding mutations from previous crashed sessions
-    let _ = platform::reconcile_startup_forwarding();
 
     let args: Vec<String> = std::env::args().collect();
 
@@ -89,7 +81,12 @@ fn main() {
         .iter()
         .any(|a| a == "--version" || a == "-v" || a.eq_ignore_ascii_case("version"))
     {
-        println!("rustrict (x86_64-pc-windows-msvc) [rolling release]");
+        println!(
+            "rustrict {} ({}-{})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::ARCH,
+            std::env::consts::OS
+        );
         return;
     }
 
@@ -160,6 +157,48 @@ fn main() {
         }
         return;
     }
+
+    // Strict validation of options: reject unknown flags starting with '-'
+    let mut skip_next = false;
+    for (idx, arg) in args.iter().enumerate().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg.starts_with('-') {
+            let is_known = match arg.as_str() {
+                "-h" | "--help" | "-v" | "--version" | "-l" | "--list-interfaces" | "--offline"
+                | "--no-adapter" | "--router-lab" | "--strict" | "--permissive" => true,
+                "-i" | "--interface" | "-b" | "--blockmode" | "-s" | "--server"
+                | "--server-only" => {
+                    // Check if next arg is a value rather than another flag
+                    if idx + 1 < args.len() && !args[idx + 1].starts_with('-') {
+                        skip_next = true;
+                    }
+                    true
+                }
+                _ => {
+                    arg.starts_with("--interface=")
+                        || arg.starts_with("--server=")
+                        || arg.starts_with("--server-only=")
+                        || arg.starts_with("--blockmode=")
+                }
+            };
+            if !is_known {
+                eprintln!(
+                    "{} Unrecognized option '{}'. Run 'rustrict --help' for usage.",
+                    "[ERR]".bright_red().bold(),
+                    arg
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
+    // Reconcile un-reverted static neighbor pins and IPv4 forwarding mutations from previous crashed sessions
+    #[cfg(windows)]
+    let _ = platform::reconcile_startup_neighbor_pins();
+    let _ = platform::reconcile_startup_forwarding();
 
     // Check for --server and --server-only options
     let mut server_port: Option<u16> = None;
@@ -448,12 +487,6 @@ fn main() {
             .expect("Failed to initialize async runtime");
         let event_bus = rustrict::server::EventBus::new(100);
         let hosts_state = std::sync::Arc::new(parking_lot::RwLock::new(Vec::new()));
-        let standalone_registry = std::sync::Arc::new(
-            rustrict::gateway::admin::RouterRegistry::new(std::net::Ipv4Addr::new(192, 168, 1, 1)),
-        );
-        let standalone_engine = std::sync::Arc::new(
-            rustrict::gateway::admin::PolicyExecutionEngine::new(standalone_registry),
-        );
 
         let token = std::env::var("RUSTRICT_API_TOKEN").unwrap_or_else(|_| {
             let mut buf = [0u8; 32];
@@ -470,7 +503,7 @@ fn main() {
             event_bus: event_bus.clone(),
             hosts: hosts_state.clone(),
             auth_token: Some(token),
-            router_engine: Some(standalone_engine),
+            router_engine: Some(app.policy_engine().clone()),
         });
         let _guard = rt.enter();
         rustrict::server::spawn_server_background(port, app_state);

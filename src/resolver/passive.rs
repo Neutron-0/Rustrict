@@ -11,6 +11,7 @@ pub struct PassiveIdentitySniffer {
     entries: Arc<RwLock<HashMap<Ipv4Addr, (MacAddress, String)>>>,
     running: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
+    arp_alerts: Arc<parking_lot::Mutex<Vec<crate::defense::ArpAlert>>>,
 }
 
 impl PassiveIdentitySniffer {
@@ -19,25 +20,29 @@ impl PassiveIdentitySniffer {
             entries: Arc::new(RwLock::new(HashMap::new())),
             running: Arc::new(AtomicBool::new(false)),
             handle: None,
+            arp_alerts: Arc::new(parking_lot::Mutex::new(Vec::new())),
         }
     }
 
     pub fn new(device_path: &str) -> Self {
         let entries = Arc::new(RwLock::new(HashMap::new()));
         let running = Arc::new(AtomicBool::new(true));
+        let arp_alerts = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
         let entries_clone = Arc::clone(&entries);
         let running_clone = Arc::clone(&running);
+        let arp_alerts_clone = Arc::clone(&arp_alerts);
         let dev_str = device_path.to_string();
 
         let handle = thread::spawn(move || {
-            run_passive_loop(&dev_str, entries_clone, running_clone);
+            run_passive_loop(&dev_str, entries_clone, running_clone, arp_alerts_clone);
         });
 
         Self {
             entries,
             running,
             handle: Some(handle),
+            arp_alerts,
         }
     }
 
@@ -51,6 +56,10 @@ impl PassiveIdentitySniffer {
             .iter()
             .map(|(&ip, (mac, name))| (ip, *mac, name.clone()))
             .collect()
+    }
+
+    pub fn arp_alerts(&self) -> Vec<crate::defense::ArpAlert> {
+        self.arp_alerts.lock().clone()
     }
 
     pub fn stop(&mut self) {
@@ -71,6 +80,7 @@ fn run_passive_loop(
     device_path: &str,
     entries: Arc<RwLock<HashMap<Ipv4Addr, (MacAddress, String)>>>,
     running: Arc<AtomicBool>,
+    arp_alerts: Arc<parking_lot::Mutex<Vec<crate::defense::ArpAlert>>>,
 ) {
     type PcapOpenLiveFn = unsafe extern "C" fn(
         device: *const i8,
@@ -151,6 +161,8 @@ fn run_passive_loop(
         return;
     }
 
+    let mut arp_detector = crate::defense::ArpSpoofDetector::new();
+
     while running.load(Ordering::Relaxed) {
         let mut header_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
         let mut data_ptr: *const u8 = std::ptr::null();
@@ -163,6 +175,20 @@ fn run_passive_loop(
             if let Some((ip, mac, hostname)) = parse_dhcp_or_broadcast(pkt_slice) {
                 entries.write().insert(ip, (mac, hostname));
             }
+
+            if let Some((ip, mac)) = parse_arp_packet(pkt_slice) {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                if let Some(alert) = arp_detector.process_arp_entry(ip, mac, now) {
+                    let mut alerts = arp_alerts.lock();
+                    if alerts.len() >= 100 {
+                        alerts.remove(0);
+                    }
+                    alerts.push(alert);
+                }
+            }
         }
     }
 
@@ -170,6 +196,30 @@ fn run_passive_loop(
         close_fn(pcap_handle);
         crate::platform::free_library(h_module);
     }
+}
+
+/// Parses ARP frame to detect sender IP and sender MAC address mappings.
+pub fn parse_arp_packet(data: &[u8]) -> Option<(Ipv4Addr, MacAddress)> {
+    if data.len() < 42 {
+        return None;
+    }
+    let eth_proto = u16::from_be_bytes([data[12], data[13]]);
+    if eth_proto != 0x0806 {
+        return None;
+    }
+    let htype = u16::from_be_bytes([data[14], data[15]]);
+    let ptype = u16::from_be_bytes([data[16], data[17]]);
+    let hlen = data[18];
+    let plen = data[19];
+    if htype != 1 || ptype != 0x0800 || hlen != 6 || plen != 4 {
+        return None;
+    }
+    let sender_mac = MacAddress([data[22], data[23], data[24], data[25], data[26], data[27]]);
+    let sender_ip = Ipv4Addr::new(data[28], data[29], data[30], data[31]);
+    if sender_ip.is_unspecified() || sender_mac.is_zero() || sender_mac.is_broadcast() {
+        return None;
+    }
+    Some((sender_ip, sender_mac))
 }
 
 /// Parses DHCP Option 12 (Host Name) or NetBIOS Host Announcements

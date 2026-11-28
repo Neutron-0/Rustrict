@@ -67,31 +67,50 @@ fn test_token_bucket_low_rates_no_packet_loss() {
 
     // Rates: 50kbit, 100kbit, 200kbit
     for &rate in &[50_000u64, 100_000u64, 200_000u64] {
-        let mut bucket = TokenBucket::new(rate, Some(frame_bits * 2));
-        // First frame consumes initial burst capacity immediately
-        assert_eq!(bucket.consume_or_wait(frame_bits), TokenResult::Immediate);
+        // 1. Verify default capacity (burst_capacity_bits: None) allows at least one full MTU frame immediately
+        let mut default_bucket = TokenBucket::new(rate, None);
+        assert_eq!(
+            default_bucket.consume_or_wait(frame_bits),
+            TokenResult::Immediate,
+            "Default capacity must allow at least one full 1500-byte MTU frame immediately"
+        );
+        // Exhaust any remaining burst capacity
+        while default_bucket.consume_or_wait(frame_bits) == TokenResult::Immediate {}
+        // Once burst capacity is exhausted, the next frame must be PACED/DELAYED, NEVER DROPPED!
+        let res = default_bucket.consume_or_wait(frame_bits);
+        match res {
+            TokenResult::Delay(d) => {
+                assert!(d.as_secs_f64() > 0.0, "Wait duration must be positive");
+            }
+            other => panic!(
+                "Rate {} dropped packet instead of pacing after burst exhausted: {:?}",
+                rate, other
+            ),
+        }
 
-        // Exhaust remaining burst capacity
-        let _ = bucket.consume_or_wait(frame_bits);
-
-        // Next frame must be DELAYED/PACED smoothly, NEVER DROPPED!
-        let res = bucket.consume_or_wait(frame_bits);
+        // 2. Verify custom burst capacity allows multiple frames
+        let mut custom_bucket = TokenBucket::new(rate, Some(frame_bits * 2));
+        assert_eq!(
+            custom_bucket.consume_or_wait(frame_bits),
+            TokenResult::Immediate
+        );
+        assert_eq!(
+            custom_bucket.consume_or_wait(frame_bits),
+            TokenResult::Immediate
+        );
+        let res = custom_bucket.consume_or_wait(frame_bits);
         match res {
             TokenResult::Delay(d) => {
                 let expected_wait = (frame_bits as f64) / (rate as f64);
                 let actual_wait = d.as_secs_f64();
                 assert!(
                     (actual_wait - expected_wait).abs() < 0.05,
-                    "Wait time mismatch for rate {}: expected {}, got {}",
-                    rate,
+                    "Custom burst wait time mismatch: expected {}, got {}",
                     expected_wait,
                     actual_wait
                 );
             }
-            other => panic!(
-                "Rate {} dropped packet instead of pacing: {:?}",
-                rate, other
-            ),
+            other => panic!("Rate {} dropped packet: {:?}", rate, other),
         }
     }
 }

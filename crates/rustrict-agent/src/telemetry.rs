@@ -130,11 +130,16 @@ fn get_or_create_stable_device_id() -> String {
         }
     }
 
-    let seed = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let new_id = format!("node-{:032x}", seed);
+    let mut rand_bytes = [0u8; 16];
+    if getrandom::getrandom(&mut rand_bytes).is_err() {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        rand_bytes.copy_from_slice(&seed.to_be_bytes());
+    }
+    let hex_str: String = rand_bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    let new_id = format!("node-{}", hex_str);
     if let Some(parent) = id_path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }

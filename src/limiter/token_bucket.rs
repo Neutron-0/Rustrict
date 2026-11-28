@@ -21,9 +21,11 @@ impl TokenBucket {
         let rate = rate_bps.max(1);
         let capacity = burst_capacity_bits.unwrap_or_else(|| {
             // Adaptive burst allowance: 250ms of traffic, bounded to avoid excessive burst at low rates
+            // Ethernet MTU (1500) + framing overhead (38 bytes) = 1538 bytes = 12,304 bits.
+            let min_frame_bits = (1500 + 38) * 8; // 12,304 bits
             let burst = (rate as f64 * 0.25) as u64;
-            let floor = (1500 * 8).min(rate * 2);
-            burst.max(floor).max(1500 * 8)
+            let floor = min_frame_bits.min(rate * 2);
+            burst.max(floor).max(min_frame_bits)
         });
 
         Self {

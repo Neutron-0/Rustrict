@@ -121,7 +121,7 @@ impl ArpGuard {
             .map_err(|e| format!("Failed to invoke netsh: {}", e))?;
         if out.status.success() {
             #[cfg(windows)]
-            crate::platform::clear_neighbor_journal();
+            let _ = crate::platform::remove_neighbor_pin_journal(iface_name, self.gateway_ip);
             Ok(format!(
                 "Released static ARP pin for {} on '{}'",
                 ip_str, iface_name
