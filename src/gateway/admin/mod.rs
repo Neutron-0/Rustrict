@@ -54,7 +54,10 @@ pub use plan::{
     PolicyDuration, PolicyLifecycleState, PolicyPersistence, PolicyScope, RouterIdentity,
 };
 pub use provider::RouterAdminProvider;
-pub use registry::{ProviderDescriptor, RegistryStatus, RouterRegistry};
+pub use registry::{
+    mock_provider_allowed, mock_provider_gate, ProviderDescriptor, RegistryStatus, RouterRegistry,
+    MOCK_PROVIDER_OPT_IN_ENV,
+};
 pub use ssh::{
     escape_posix_single_quotes, find_ssh_client, validate_ip_str, validate_mac_str,
     validate_policy_id, validate_shell_arg, MockSshExecutor, ProcessSshExecutor,

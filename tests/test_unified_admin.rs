@@ -9,6 +9,30 @@ use rustrict::gateway::admin::{
 };
 
 #[test]
+fn test_registry_rejects_empty_and_unspecified_target_scope() {
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let registry = RouterRegistry::with_mock_policy(gateway_ip, true);
+
+    // An empty list is not a safe no-op: there is no target to protect.
+    let empty = PolicyScope::SpecificTargets(Vec::new());
+    let err = registry.validate_scope_safety(&empty).unwrap_err();
+    assert!(
+        matches!(err, AdminError::ScopeViolation(_)),
+        "expected ScopeViolation, got {:?}",
+        err
+    );
+
+    // 0.0.0.0 means "any address" in the rules the providers build.
+    let any = PolicyScope::SpecificTargets(vec![Ipv4Addr::UNSPECIFIED]);
+    let err = registry.validate_scope_safety(&any).unwrap_err();
+    assert!(
+        matches!(err, AdminError::LockoutPrevented(_)),
+        "expected LockoutPrevented, got {:?}",
+        err
+    );
+}
+
+#[test]
 fn test_registry_registration_and_inventory() {
     let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
     let registry = RouterRegistry::new(gateway_ip);
@@ -297,6 +321,105 @@ fn test_registry_lockout_prevention_for_gateway_and_controller() {
 }
 
 #[test]
+fn test_registry_lockout_prevention_for_verified_router_address() {
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    // The router's real management address differs from the route-table gateway (secondary
+    // management IP / NAT / VLAN), so only the verified identity can protect it.
+    let router_mgmt_ip = Ipv4Addr::new(192, 168, 1, 254);
+
+    let registry = RouterRegistry::new(gateway_ip);
+    registry.set_controller_ip(Ipv4Addr::new(192, 168, 1, 50));
+
+    let mock_provider = Arc::new(MockRouterAdminProvider::new(router_mgmt_ip));
+    registry
+        .connect("mock", mock_provider, "internal://mock-verified-address")
+        .expect("Connect should succeed");
+
+    let req = OperationPlanRequest::new(
+        PolicyScope::SpecificTargets(vec![router_mgmt_ip]),
+        PolicyDuration::Indefinite,
+        PolicyPersistence::VolatileSession,
+    );
+    match registry.apply_policy(&req) {
+        Err(AdminError::LockoutPrevented(msg)) => assert!(
+            msg.contains("verified management address"),
+            "Expected the verified-address lockout message, got: {}",
+            msg
+        ),
+        other => panic!(
+            "Expected LockoutPrevented for the verified router address, got {:?}",
+            other
+        ),
+    }
+
+    // A client address is still allowed, so the check did not become a blanket refusal.
+    let safe_req = OperationPlanRequest::new(
+        PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100)]),
+        PolicyDuration::Indefinite,
+        PolicyPersistence::VolatileSession,
+    );
+    assert!(registry.apply_policy(&safe_req).is_ok());
+}
+
+#[test]
+fn test_management_plane_safety_is_derived_from_rule_shape_and_targets() {
+    use rustrict::gateway::admin::plan::{management_plane_safe_for, EnforcementScope};
+
+    let router = Ipv4Addr::new(192, 168, 1, 1);
+
+    // Forward-path-only rules cannot match the router's own management traffic.
+    assert!(management_plane_safe_for(
+        EnforcementScope::ForwardPathOnly,
+        &PolicyScope::NetworkWide,
+        router
+    ));
+
+    // A provider whose rules can hit the management path cannot prove network-wide safety.
+    assert!(!management_plane_safe_for(
+        EnforcementScope::IncludesManagementPath,
+        &PolicyScope::NetworkWide,
+        router
+    ));
+
+    // Per-device rules are safe unless they name the router or an unspecified address.
+    assert!(management_plane_safe_for(
+        EnforcementScope::ForwardPathOnly,
+        &PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100)]),
+        router
+    ));
+    assert!(!management_plane_safe_for(
+        EnforcementScope::ForwardPathOnly,
+        &PolicyScope::SpecificTargets(vec![router]),
+        router
+    ));
+    assert!(!management_plane_safe_for(
+        EnforcementScope::ForwardPathOnly,
+        &PolicyScope::SpecificTargets(vec![Ipv4Addr::UNSPECIFIED]),
+        router
+    ));
+    assert!(!management_plane_safe_for(
+        EnforcementScope::IncludesManagementPath,
+        &PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100), router]),
+        router
+    ));
+
+    // A provider whose rules can hit the management path cannot prove safety even for a
+    // client-only target set.
+    assert!(!management_plane_safe_for(
+        EnforcementScope::IncludesManagementPath,
+        &PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100)]),
+        router
+    ));
+
+    // An unknown router management address cannot be excluded, so per-device scope is unsafe.
+    assert!(!management_plane_safe_for(
+        EnforcementScope::ForwardPathOnly,
+        &PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100)]),
+        Ipv4Addr::UNSPECIFIED
+    ));
+}
+
+#[test]
 fn test_registry_duplicate_policy_rejection() {
     let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
     let registry = RouterRegistry::new(gateway_ip);
@@ -331,6 +454,133 @@ fn test_registry_duplicate_policy_rejection() {
         .resume_policy(&req.scope)
         .expect("Resume should succeed");
     assert!(registry.apply_policy(&req).is_ok());
+}
+
+#[test]
+fn test_registry_connect_requires_authenticated_provider() {
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let registry = RouterRegistry::new(gateway_ip);
+
+    let mock_provider = Arc::new(MockRouterAdminProvider::new(gateway_ip));
+    mock_provider.set_authenticated(false);
+    match registry.connect("mock", mock_provider, "internal://mock-test") {
+        Err(AdminError::AuthenticationFailed(msg)) => {
+            assert!(msg.contains("refusing to connect"), "{msg}");
+        }
+        other => panic!("Expected AuthenticationFailed, got {other:?}"),
+    }
+    assert!(!registry.is_connected());
+    assert_eq!(registry.active_provider_id(), None);
+}
+
+#[test]
+fn test_registry_read_only_operations_reject_lapsed_session() {
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let registry = RouterRegistry::new(gateway_ip);
+
+    let mock_provider = Arc::new(MockRouterAdminProvider::new(gateway_ip));
+    registry
+        .connect("mock", mock_provider.clone(), "internal://mock-test")
+        .expect("Connect should succeed");
+    assert!(registry.query_active_policies().is_ok());
+
+    // Session drops after the connection was registered.
+    mock_provider.set_authenticated(false);
+
+    assert!(matches!(
+        registry.detect_identity(),
+        Err(AdminError::AuthenticationFailed(_))
+    ));
+    assert!(matches!(
+        registry.query_active_policies(),
+        Err(AdminError::AuthenticationFailed(_))
+    ));
+    assert!(matches!(
+        registry.list_devices(),
+        Err(AdminError::AuthenticationFailed(_))
+    ));
+}
+
+#[test]
+fn test_registry_policy_helpers_reject_lapsed_session() {
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let registry = RouterRegistry::new(gateway_ip);
+
+    let mock_provider = Arc::new(MockRouterAdminProvider::new(gateway_ip));
+    registry
+        .connect("mock", mock_provider.clone(), "internal://mock-test")
+        .expect("Connect should succeed");
+
+    let req = OperationPlanRequest::new(
+        PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100)]),
+        PolicyDuration::Indefinite,
+        PolicyPersistence::VolatileSession,
+    );
+    registry
+        .apply_policy(&req)
+        .expect("Apply should succeed while authenticated");
+
+    // Session drops after the connection was registered. The mock provider still answers the
+    // duplicate query, resume and reconcile calls, so only the registry re-check can stop them.
+    mock_provider.set_authenticated(false);
+
+    assert!(matches!(
+        registry.check_duplicate_policy(&req.scope),
+        Err(AdminError::AuthenticationFailed(_))
+    ));
+    assert!(matches!(
+        registry.resume_policy(&req.scope),
+        Err(AdminError::AuthenticationFailed(_))
+    ));
+    assert!(matches!(
+        registry.reconcile_policies(),
+        Err(AdminError::AuthenticationFailed(_))
+    ));
+}
+
+#[test]
+fn test_registry_apply_rejects_unsafe_management_plane() {
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let registry = RouterRegistry::new(gateway_ip);
+
+    let mock_provider = Arc::new(MockRouterAdminProvider::new(gateway_ip));
+    // Simulate a provider whose rule shape cannot prove management-plane safety.
+    mock_provider
+        .management_plane_safe
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    registry
+        .connect("mock", mock_provider.clone(), "internal://mock-test")
+        .expect("Connect should succeed");
+
+    let per_device = OperationPlanRequest::new(
+        PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100)]),
+        PolicyDuration::Indefinite,
+        PolicyPersistence::VolatileSession,
+    );
+    match registry.apply_policy(&per_device) {
+        Err(AdminError::LockoutPrevented(msg)) => {
+            assert!(msg.contains("Per-device policy rejected"), "{msg}");
+        }
+        other => panic!("Expected LockoutPrevented for per-device policy, got {other:?}"),
+    }
+
+    let network_wide = OperationPlanRequest::new(
+        PolicyScope::NetworkWide,
+        PolicyDuration::Indefinite,
+        PolicyPersistence::VolatileSession,
+    );
+    match registry.apply_policy(&network_wide) {
+        Err(AdminError::LockoutPrevented(msg)) => {
+            assert!(msg.contains("Network-wide policy rejected"), "{msg}");
+        }
+        other => panic!("Expected LockoutPrevented for network-wide policy, got {other:?}"),
+    }
+
+    // Both rejected calls must have mutated nothing on the router.
+    assert!(registry
+        .query_active_policies()
+        .expect("Query should succeed")
+        .is_empty());
 }
 
 #[test]
@@ -585,6 +835,54 @@ fn test_read_only_diagnostics_and_inventory_perform_zero_mutations() {
         0,
         "No active policies should be persisted by read-only operations"
     );
+}
+
+#[test]
+fn test_lockout_prevention_for_per_device_scope_when_plane_not_proven() {
+    use rustrict::gateway::admin::{PolicyExecutionEngine, PolicyStore};
+
+    let gateway_ip = Ipv4Addr::new(192, 168, 1, 1);
+    let registry = Arc::new(RouterRegistry::new(gateway_ip));
+    let mock = Arc::new(MockRouterAdminProvider::new(gateway_ip));
+    // Provider cannot prove its rule shape leaves management traffic alone.
+    mock.management_plane_safe
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    registry
+        .connect("mock", mock.clone(), "internal://mock-safety")
+        .expect("Connect mock succeeds");
+
+    let store = Arc::new(PolicyStore::in_memory());
+    let engine = PolicyExecutionEngine::with_store(registry.clone(), store.clone());
+
+    let req = OperationPlanRequest::new(
+        // A client address, so the registry's own lockout check passes: only the provider's
+        // management-plane proof can stop this policy.
+        PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 100)]),
+        PolicyDuration::Indefinite,
+        PolicyPersistence::VolatileSession,
+    );
+
+    // The dry run is still produced, but it must say that apply would refuse it.
+    let plan = engine
+        .plan_policy(&req)
+        .expect("plan should still be produced for review");
+    assert!(!plan.management_plane_safe);
+    assert!(
+        plan.uncertainties_and_risks
+            .iter()
+            .any(|risk| risk.contains("WILL BE REJECTED")),
+        "dry-run risks should warn the policy will be rejected: {:?}",
+        plan.uncertainties_and_risks
+    );
+
+    match engine.apply_policy(&req) {
+        Err(AdminError::LockoutPrevented(msg)) => assert!(
+            msg.contains("management plane safety could not be proven"),
+            "Lockout message expected: {}",
+            msg
+        ),
+        other => panic!("Expected LockoutPrevented error, got {:?}", other),
+    }
 }
 
 #[test]

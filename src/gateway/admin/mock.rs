@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use crate::gateway::admin::capabilities::{CapabilityClassification, RouterCapabilityMatrix};
 use crate::gateway::admin::plan::{
-    ActivePolicyStatus, AdminError, OperationPlan, OperationPlanRequest, PolicyDuration,
-    PolicyPersistence, PolicyScope, RouterIdentity,
+    management_plane_safe_for, ActivePolicyStatus, AdminError, EnforcementScope, OperationPlan,
+    OperationPlanRequest, PolicyDuration, PolicyPersistence, PolicyScope, RouterIdentity,
 };
 use crate::gateway::admin::provider::RouterAdminProvider;
 
@@ -285,7 +285,14 @@ impl RouterAdminProvider for MockRouterAdminProvider {
             auth_established: self.authenticated.load(Ordering::SeqCst),
             expected_wan_impact: "Outbound internet access halted; external sockets receive ICMP Admin Prohibited".into(),
             expected_lan_impact: "Local intra-subnet LAN communication and router management plane (HTTP/HTTPS) remain 100% accessible".into(),
-            management_plane_safe: self.management_plane_safe.load(Ordering::SeqCst),
+            // Derived like the real providers, with an override the tests use to simulate a
+            // provider whose rule shape cannot prove management safety.
+            management_plane_safe: self.management_plane_safe.load(Ordering::SeqCst)
+                && management_plane_safe_for(
+                    EnforcementScope::ForwardPathOnly,
+                    &req.scope,
+                    self.identity.ip,
+                ),
             recovery_mechanism: recovery,
             uncertainties_and_risks: risks,
             is_dry_run: true,

@@ -75,15 +75,15 @@ fn sanitize_auth_headers_in_place(out: &mut String) {
 
     let mut search_from = 0;
     'outer: while search_from < out.len() {
-        let lower_bytes: Vec<u8> = out.as_bytes()[search_from..]
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .collect();
+        let haystack = &out.as_bytes()[search_from..];
 
         // Find the earliest matching prefix among all prefixes
         let mut earliest: Option<(usize, usize)> = None;
         for prefix in AUTH_PREFIXES {
-            if let Some(pos) = lower_bytes.windows(prefix.len()).position(|w| w == *prefix) {
+            if let Some(pos) = haystack
+                .windows(prefix.len())
+                .position(|w| w.eq_ignore_ascii_case(prefix))
+            {
                 match earliest {
                     Some((min_pos, _)) if pos < min_pos => {
                         earliest = Some((pos, prefix.len()));
@@ -198,17 +198,14 @@ fn sanitize_key_values_in_place(out: &mut String) {
 
     let mut search_from = 0;
     'outer: while search_from < out.len() {
-        let lower_bytes: Vec<u8> = out.as_bytes()[search_from..]
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .collect();
+        let haystack = &out.as_bytes()[search_from..];
 
         // Find the earliest matching pattern
         let mut earliest: Option<(usize, usize)> = None;
         for pattern in SECRET_PATTERNS {
-            if let Some(pos) = lower_bytes
+            if let Some(pos) = haystack
                 .windows(pattern.len())
-                .position(|w| w == *pattern)
+                .position(|w| w.eq_ignore_ascii_case(pattern))
             {
                 match earliest {
                     Some((min_pos, _)) if pos < min_pos => {
@@ -428,22 +425,45 @@ pub struct PolicyExecutionEngine {
     last_persistence_error: Arc<parking_lot::RwLock<Option<String>>>,
 }
 
+/// Detects whether the current binary is a Cargo test binary by its on-disk location
+/// (`<target-dir>/<profile>/deps/<name>-<hash>.exe`). Used both for ephemeral policy storage
+/// and for gating the mock router provider to test/lab environments.
+pub(crate) fn running_under_cargo_test() -> bool {
+    match std::env::current_exe() {
+        Ok(exe) => looks_like_cargo_test_binary(&exe),
+        Err(_) => false,
+    }
+}
+
+/// A Cargo test artifact is named `<crate>-<16 hex digits>` and sits directly in a `deps`
+/// directory. The hash is the signal that matters: requiring a directory literally named
+/// `target` would also miss every build that sets `CARGO_TARGET_DIR`.
+fn looks_like_cargo_test_binary(exe: &std::path::Path) -> bool {
+    let in_deps_dir = exe
+        .parent()
+        .and_then(|p| p.file_name())
+        .is_some_and(|n| n == "deps");
+    in_deps_dir && is_cargo_hashed_binary(exe)
+}
+
+/// Cargo names test artifacts `<crate>-<16 lowercase hex digits>`. Requiring the hash keeps a
+/// real installation that happens to live under a `target/deps` directory from being mistaken
+/// for a test binary, which would open the mock gate in a production build.
+fn is_cargo_hashed_binary(exe: &std::path::Path) -> bool {
+    let Some(stem) = exe.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some((_, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn is_test_environment() -> bool {
-    if cfg!(test) {
+    if cfg!(test) || std::env::var_os("RUSTRICT_EPHEMERAL_STORE").is_some() {
         return true;
     }
-    if let Ok(exe) = std::env::current_exe() {
-        let path_str = exe.to_string_lossy();
-        if path_str.contains("deps")
-            || exe
-                .file_name()
-                .and_then(|f| f.to_str())
-                .is_some_and(|name| name.starts_with("test_"))
-        {
-            return true;
-        }
-    }
-    false
+    running_under_cargo_test()
 }
 
 impl PolicyExecutionEngine {
@@ -523,6 +543,13 @@ impl PolicyExecutionEngine {
             ))
         })?;
 
+        if !active_provider.is_authenticated() {
+            return Err(AdminError::AuthenticationFailed(format!(
+                "Selected router provider '{}' ({}) is not authenticated. Configure credentials or run 'router connect' first.",
+                desc.id, desc.name
+            )));
+        }
+
         // Lockout protection
         self.registry.validate_scope_safety(&req.scope)?;
 
@@ -554,6 +581,14 @@ impl PolicyExecutionEngine {
 
         let mut plan = active_provider.plan_operation(req)?;
         plan.is_dry_run = true;
+
+        // A dry run is still produced for review, but say plainly that apply would refuse it.
+        if !plan.management_plane_safe {
+            plan.uncertainties_and_risks.push(
+                "APPLICATION WILL BE REJECTED: management plane safety could not be proven for this scope (lockout risk). Target devices other than the router's management address, or use a provider whose rules stay in the forward path."
+                    .into(),
+            );
+        }
 
         // Check for prior unresolved partial failures or unknown states from store
         for p in self.store.historical_policies() {
@@ -712,15 +747,8 @@ impl PolicyExecutionEngine {
         // 2. Lockout protection for router gateway IP and controller host IP
         self.registry.validate_scope_safety(&req.scope)?;
 
-        let plan = active_provider.plan_operation(req)?;
-        if req.scope == PolicyScope::NetworkWide && !plan.management_plane_safe {
-            return Err(AdminError::LockoutPrevented(format!(
-                "Network-wide policy rejected for provider '{}': management plane safety could not be proven (lockout risk). Use per-device scope (SpecificTargets) instead.",
-                desc.name
-            )));
-        }
-
-        // 3. Pre-validate declared provider capabilities BEFORE mutation
+        // 3. Pre-validate declared provider capabilities BEFORE mutation and planning,
+        //    so an unsupported or malformed request never reaches the provider.
         let caps = active_provider.inspect_capabilities();
 
         match &req.scope {
@@ -745,6 +773,23 @@ impl PolicyExecutionEngine {
                     )));
                 }
             }
+        }
+
+        let plan = active_provider.plan_operation(req)?;
+        // The provider derives this from the rule shape it actually applies (forward path only)
+        // and the target set, so a `false` here means the policy could cut off the router's own
+        // management plane. Refuse it for every scope, not only network-wide.
+        if !plan.management_plane_safe {
+            return Err(AdminError::LockoutPrevented(match &req.scope {
+                PolicyScope::NetworkWide => format!(
+                    "Network-wide policy rejected for provider '{}': management plane safety could not be proven (lockout risk). Use per-device scope (SpecificTargets) instead.",
+                    desc.name
+                ),
+                PolicyScope::SpecificTargets(_) => format!(
+                    "Per-device policy rejected for provider '{}': management plane safety could not be proven for the target set (lockout risk). Check that no target is the router's management address.",
+                    desc.name
+                ),
+            }));
         }
 
         // Autonomous timed recovery pre-validation: reject temporary policies if unsupported
@@ -1118,6 +1163,12 @@ impl PolicyExecutionEngine {
         })?;
 
         let policies = active_provider.query_active_policies()?;
+        if !active_provider.is_authenticated() {
+            return Err(AdminError::AuthenticationFailed(format!(
+                "Router provider '{}' ({}) session is no longer authenticated.",
+                desc.id, desc.name
+            )));
+        }
         let router_identity_summary = self
             .registry
             .get_status()
@@ -1161,6 +1212,12 @@ impl PolicyExecutionEngine {
         })?;
 
         let policies = active_provider.reconcile_policies()?;
+        if !active_provider.is_authenticated() {
+            return Err(AdminError::AuthenticationFailed(format!(
+                "Router provider '{}' ({}) session is no longer authenticated.",
+                desc.id, desc.name
+            )));
+        }
         let router_identity_summary = self
             .registry
             .get_status()
@@ -1180,14 +1237,16 @@ impl PolicyExecutionEngine {
                 p
             })
             .collect();
-        let res = self.store.update_policies_from_reconcile(&enriched);
+        let res = self
+            .store
+            .update_policies_from_reconcile_for_provider(&enriched, Some(&desc.name));
         self.record_persistence_result(res);
         Ok(enriched)
     }
 
     /// Queries connected client devices in a strictly read-only manner
     pub fn list_devices(&self) -> Result<Vec<RouterDeviceEntry>, AdminError> {
-        let _active_id = self.registry.active_provider_id().ok_or_else(|| {
+        let active_id = self.registry.active_provider_id().ok_or_else(|| {
             AdminError::UnsupportedOperation(
                 "No router provider is currently connected. Establish a connection first with 'router connect <provider>'."
                     .into(),
@@ -1198,7 +1257,14 @@ impl PolicyExecutionEngine {
                 "No active router provider available in registry.".into(),
             )
         })?;
-        active_provider.list_devices()
+        let devices = active_provider.list_devices()?;
+        if !active_provider.is_authenticated() {
+            return Err(AdminError::AuthenticationFailed(format!(
+                "Router provider '{}' session is no longer authenticated.",
+                active_id
+            )));
+        }
+        Ok(devices)
     }
 
     /// Returns a normalized, unified listing of router policies across providers,
@@ -1212,9 +1278,9 @@ impl PolicyExecutionEngine {
         let mut unified = Vec::new();
         let mut seen_ids = std::collections::HashSet::new();
 
-        // 1. If connected and authenticated, query live physical router state
+        // 1. If connected and authenticated, query live physical router state (read-only)
         if is_connected && is_authed {
-            if let Ok(live_policies) = self.reconcile_policies() {
+            if let Ok(live_policies) = self.query_active_policies() {
                 let pid = active_id.clone().unwrap_or_else(|| "unknown".into());
                 for live in &live_policies {
                     seen_ids.insert(live.policy_id.clone());
@@ -1893,5 +1959,44 @@ impl RouterAdminProvider for PolicyExecutionEngine {
 
     fn list_devices(&self) -> Result<Vec<RouterDeviceEntry>, AdminError> {
         self.list_devices()
+    }
+}
+
+#[cfg(test)]
+mod cargo_test_detection_tests {
+    use super::looks_like_cargo_test_binary;
+    use std::path::Path;
+
+    #[test]
+    fn hashed_binary_in_deps_dir_is_a_test_binary() {
+        assert!(looks_like_cargo_test_binary(Path::new(
+            "C:/build/rustrict/debug/deps/test_unified_admin-1a2b3c4d5e6f7890.exe"
+        )));
+    }
+
+    #[test]
+    fn hashed_binary_is_detected_with_a_custom_target_dir() {
+        // CARGO_TARGET_DIR means the path has no `target` component; the hash still identifies
+        // a Cargo test artifact.
+        assert!(looks_like_cargo_test_binary(Path::new(
+            "D:/cache/cargo/debug/deps/rustrict-0f9e8d7c6b5a4321.exe"
+        )));
+    }
+
+    #[test]
+    fn installed_binary_under_target_deps_is_not_a_test_binary() {
+        assert!(!looks_like_cargo_test_binary(Path::new(
+            "C:/target/deps/rustrict.exe"
+        )));
+        assert!(!looks_like_cargo_test_binary(Path::new(
+            "C:/target/deps/test_unified_admin.exe"
+        )));
+    }
+
+    #[test]
+    fn hashed_binary_outside_deps_is_not_a_test_binary() {
+        assert!(!looks_like_cargo_test_binary(Path::new(
+            "C:/Program Files/Rustrict/bin/rustrict-1a2b3c4d5e6f7890.exe"
+        )));
     }
 }

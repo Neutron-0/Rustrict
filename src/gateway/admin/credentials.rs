@@ -339,7 +339,12 @@ pub fn save_protected_credentials(
     })?;
 
     #[cfg(windows)]
-    let _ = crate::platform::ensure_secure_dacl(path);
+    crate::platform::ensure_secure_dacl(path).map_err(|e| {
+        AdminError::CommunicationError(format!(
+            "Protected credentials written but ACL hardening failed: {}",
+            e
+        ))
+    })?;
 
     Ok(())
 }

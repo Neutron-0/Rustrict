@@ -70,6 +70,50 @@ impl PolicyScope {
     }
 }
 
+/// Where a provider's rules sit in the packet path. This is what a provider can actually prove
+/// about the router's own management plane; it is not an operator-selectable preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnforcementScope {
+    /// Rules live in the forward path (LAN→WAN transit) only. Packets addressed to the router
+    /// itself — HTTP/HTTPS/SSH/REST management — are never matched, so the management plane
+    /// survives by construction.
+    ForwardPathOnly,
+    /// Rules can also match traffic addressed to the router (input/management path), so
+    /// management safety cannot be proven from the rule shape.
+    IncludesManagementPath,
+}
+
+/// Derives `management_plane_safe` from the rule shape a provider applies and the target set,
+/// instead of trusting a hardcoded constant.
+///
+/// Safety requires the provider's rules to live entirely in the forward path; a provider whose
+/// rules can also match traffic addressed to the router itself can never prove management-plane
+/// safety for any scope. Given that:
+///
+/// - Network-wide scope is safe (forward-path rules never match router-addressed traffic).
+/// - Per-device scope is safe only when the target list is non-empty, the router's management
+///   address is known (so it can be excluded) and no target names the router or an unspecified
+///   ("any") address. An empty list is rejected rather than treated as vacuously safe.
+pub fn management_plane_safe_for(
+    enforcement: EnforcementScope,
+    scope: &PolicyScope,
+    router_management_ip: Ipv4Addr,
+) -> bool {
+    if enforcement != EnforcementScope::ForwardPathOnly {
+        return false;
+    }
+    match scope {
+        PolicyScope::NetworkWide => true,
+        PolicyScope::SpecificTargets(targets) => {
+            !router_management_ip.is_unspecified()
+                && !targets.is_empty()
+                && targets
+                    .iter()
+                    .all(|ip| !ip.is_unspecified() && *ip != router_management_ip)
+        }
+    }
+}
+
 /// Temporal duration for an administrative policy
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PolicyDuration {
@@ -421,5 +465,43 @@ impl fmt::Display for OperationSemantics {
             Self::StateChanging => write!(f, "StateChanging"),
             Self::Unknown => write!(f, "Unknown"),
         }
+    }
+}
+
+#[cfg(test)]
+mod management_plane_safety_tests {
+    use super::*;
+
+    #[test]
+    fn empty_target_list_is_not_vacuously_safe() {
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+        let empty = PolicyScope::SpecificTargets(Vec::new());
+        assert!(!management_plane_safe_for(
+            EnforcementScope::ForwardPathOnly,
+            &empty,
+            router
+        ));
+    }
+
+    #[test]
+    fn unspecified_target_is_not_safe() {
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+        let any = PolicyScope::SpecificTargets(vec![Ipv4Addr::UNSPECIFIED]);
+        assert!(!management_plane_safe_for(
+            EnforcementScope::ForwardPathOnly,
+            &any,
+            router
+        ));
+    }
+
+    #[test]
+    fn ordinary_target_with_known_router_is_safe() {
+        let router = Ipv4Addr::new(192, 168, 1, 1);
+        let target = PolicyScope::SpecificTargets(vec![Ipv4Addr::new(192, 168, 1, 50)]);
+        assert!(management_plane_safe_for(
+            EnforcementScope::ForwardPathOnly,
+            &target,
+            router
+        ));
     }
 }

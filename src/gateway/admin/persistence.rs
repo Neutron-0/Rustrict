@@ -1,7 +1,8 @@
+use parking_lot::RwLock;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fs2::FileExt;
@@ -339,6 +340,7 @@ pub fn atomic_write_file(path: &Path, content: &[u8]) -> io::Result<()> {
 pub struct PolicyStore {
     path: Option<PathBuf>,
     state: Arc<RwLock<PersistentPolicyState>>,
+    last_disk_mtime: Arc<parking_lot::Mutex<Option<SystemTime>>>,
 }
 
 impl Default for PolicyStore {
@@ -356,10 +358,12 @@ impl PolicyStore {
     /// Constructs a persistent store with a custom target path (supporting overrides and spaces)
     pub fn with_path<P: Into<PathBuf>>(path: P) -> Self {
         let path = path.into();
+        let initial_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
         let state = Self::load_from_path(&path);
         Self {
             path: Some(path),
             state: Arc::new(RwLock::new(state)),
+            last_disk_mtime: Arc::new(parking_lot::Mutex::new(initial_mtime)),
         }
     }
 
@@ -368,6 +372,7 @@ impl PolicyStore {
         Self {
             path: None,
             state: Arc::new(RwLock::new(PersistentPolicyState::new())),
+            last_disk_mtime: Arc::new(parking_lot::Mutex::new(None)),
         }
     }
 
@@ -445,11 +450,18 @@ impl PolicyStore {
     /// Syncs and merges in-memory state with any concurrent updates from disk
     pub fn sync_from_disk_if_present(&self) {
         if let Some(path) = &self.path {
-            if path.exists() {
+            if let Ok(meta) = fs::metadata(path) {
+                let disk_mtime = meta.modified().ok();
+                {
+                    let last = self.last_disk_mtime.lock();
+                    if disk_mtime.is_some() && *last == disk_mtime {
+                        return;
+                    }
+                }
                 if let Ok(content) = fs::read_to_string(path) {
                     if let Ok(disk_state) = serde_json::from_str::<PersistentPolicyState>(&content)
                     {
-                        let mut lock = self.state.write().unwrap();
+                        let mut lock = self.state.write();
                         for rec in disk_state.records {
                             if !lock
                                 .records
@@ -478,6 +490,7 @@ impl PolicyStore {
                                 lock.historical_policies.push(p);
                             }
                         }
+                        *self.last_disk_mtime.lock() = disk_mtime;
                     }
                 }
             }
@@ -552,11 +565,20 @@ impl PolicyStore {
                 }
             }
 
+            // Bound the retained audit history. Without a cap the file grows
+            // without limit and every append re-serialises all prior records.
+            const MAX_RETAINED_RECORDS: usize = 5_000;
+            if state.records.len() > MAX_RETAINED_RECORDS {
+                let excess = state.records.len() - MAX_RETAINED_RECORDS;
+                state.records.drain(0..excess);
+            }
+
             let json = serde_json::to_string_pretty(state)
                 .map_err(|e| format!("Serialization error: {}", e))?;
-
             atomic_write_file(path, json.as_bytes())
-                .map_err(|e| format!("Failed to write state file '{}': {}", path.display(), e))
+                .map_err(|e| format!("Failed to write state file '{}': {}", path.display(), e))?;
+            *self.last_disk_mtime.lock() = fs::metadata(path).and_then(|m| m.modified()).ok();
+            Ok(())
         } else {
             Ok(())
         }
@@ -571,7 +593,7 @@ impl PolicyStore {
             sanitized.error = Some(sanitize_text(err));
         }
 
-        let mut lock = self.state.write().unwrap();
+        let mut lock = self.state.write();
         lock.records.push(sanitized);
         lock.last_updated_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -590,7 +612,7 @@ impl PolicyStore {
             sanitized.last_error = Some(sanitize_text(err));
         }
 
-        let mut lock = self.state.write().unwrap();
+        let mut lock = self.state.write();
         if let Some(pos) = lock
             .historical_policies
             .iter()
@@ -614,9 +636,19 @@ impl PolicyStore {
         &self,
         live_policies: &[ActivePolicyStatus],
     ) -> Result<(), String> {
+        self.update_policies_from_reconcile_for_provider(live_policies, None)
+    }
+
+    /// Reconciles live router rules against the store, scoping `Recovered` transitions
+    /// to the active provider so rules on other routers/providers are never falsely marked recovered.
+    pub fn update_policies_from_reconcile_for_provider(
+        &self,
+        live_policies: &[ActivePolicyStatus],
+        provider_filter: Option<&str>,
+    ) -> Result<(), String> {
         let _proc_lock = self.acquire_lock()?;
         self.sync_from_disk_if_present();
-        let mut lock = self.state.write().unwrap();
+        let mut lock = self.state.write();
 
         // Update or add confirmed live policies
         for live in live_policies {
@@ -636,11 +668,16 @@ impl PolicyStore {
             }
         }
 
-        // If a previously recorded policy is no longer in live rules, mark it Recovered
+        // If a previously recorded policy for this provider is no longer in live rules, mark it Recovered
         for hist in &mut lock.historical_policies {
-            if !live_policies
-                .iter()
-                .any(|lp| lp.policy_id == hist.policy_id)
+            let same_provider = match provider_filter {
+                Some(pn) => hist.provider_name.as_deref() == Some(pn),
+                None => true,
+            };
+            if same_provider
+                && !live_policies
+                    .iter()
+                    .any(|lp| lp.policy_id == hist.policy_id)
                 && (hist.lifecycle_state == PolicyLifecycleState::Active
                     || hist.lifecycle_state == PolicyLifecycleState::Unknown)
             {
@@ -661,7 +698,7 @@ impl PolicyStore {
     pub fn mark_scope_recovered(&self, scope: &PolicyScope) -> Result<(), String> {
         let _proc_lock = self.acquire_lock()?;
         self.sync_from_disk_if_present();
-        let mut lock = self.state.write().unwrap();
+        let mut lock = self.state.write();
         for policy in &mut lock.historical_policies {
             let matched = match (&policy.scope, scope) {
                 (PolicyScope::NetworkWide, PolicyScope::NetworkWide) => true,
@@ -686,24 +723,24 @@ impl PolicyStore {
     /// Returns a copy of all audit execution records
     pub fn records(&self) -> Vec<PolicyExecutionRecord> {
         self.sync_from_disk_if_present();
-        self.state.read().unwrap().records.clone()
+        self.state.read().records.clone()
     }
 
     /// Returns a copy of all historical policy statuses
     pub fn historical_policies(&self) -> Vec<ActivePolicyStatus> {
         self.sync_from_disk_if_present();
-        self.state.read().unwrap().historical_policies.clone()
+        self.state.read().historical_policies.clone()
     }
 
     /// Reads snapshot of current persistent policy state
     pub fn snapshot(&self) -> PersistentPolicyState {
-        self.state.read().unwrap().clone()
+        self.state.read().clone()
     }
 
     /// Clears execution history and historical policies, persisting an empty state under cross-process locking
     pub fn clear(&self) -> Result<(), String> {
         let _proc_lock = self.acquire_lock()?;
-        let mut lock = self.state.write().unwrap();
+        let mut lock = self.state.write();
         lock.records.clear();
         lock.historical_policies.clear();
         lock.last_updated_unix = SystemTime::now()

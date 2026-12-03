@@ -82,19 +82,61 @@ pub struct RouterRegistry {
     controller_ip: Arc<RwLock<Option<Ipv4Addr>>>,
     descriptors: Arc<RwLock<HashMap<String, ProviderDescriptor>>>,
     active_connection: Arc<RwLock<Option<ActiveConnection>>>,
+    /// Whether the `mock` provider is registered *and* connectable. Captured once at
+    /// construction so the `connect` guard agrees with the registration decision instead of
+    /// re-reading the environment, which could contradict an explicit `with_mock_policy` choice.
+    mock_allowed: bool,
+}
+
+/// Environment variable that explicitly opts into the mock router provider outside of
+/// test/lab environments. Values `1`, `true` or `yes` (case-insensitive, trimmed) enable it.
+pub const MOCK_PROVIDER_OPT_IN_ENV: &str = "RUSTRICT_ALLOW_MOCK_PROVIDER";
+
+/// Pure decision function for whether the mock router provider may be registered.
+///
+/// It is allowed in test binaries (`cfg!(test)` or a binary located under
+/// `target/<profile>/deps/`) or when the operator explicitly opts in via
+/// `RUSTRICT_ALLOW_MOCK_PROVIDER`.
+pub fn mock_provider_gate(test_binary: bool, opt_in: Option<&str>) -> bool {
+    if test_binary {
+        return true;
+    }
+    match opt_in {
+        Some(raw) => {
+            let v = raw.trim().to_ascii_lowercase();
+            v == "1" || v == "true" || v == "yes"
+        }
+        None => false,
+    }
+}
+
+/// Returns whether the mock router provider is permitted in the current environment.
+pub fn mock_provider_allowed() -> bool {
+    let test_binary = cfg!(test) || crate::gateway::admin::engine::running_under_cargo_test();
+    mock_provider_gate(
+        test_binary,
+        std::env::var(MOCK_PROVIDER_OPT_IN_ENV).ok().as_deref(),
+    )
 }
 
 impl RouterRegistry {
     /// Creates a new router registry initialized with all supported built-in providers
     pub fn new(gateway_ip: Ipv4Addr) -> Self {
+        Self::with_mock_policy(gateway_ip, mock_provider_allowed())
+    }
+
+    /// Creates a new router registry, explicitly controlling whether the mock provider is
+    /// registered and connectable. Primarily used by tests and lab tooling.
+    pub fn with_mock_policy(gateway_ip: Ipv4Addr, allow_mock: bool) -> Self {
         let registry = Self {
             gateway_ip,
             controller_ip: Arc::new(RwLock::new(None)),
             descriptors: Arc::new(RwLock::new(HashMap::new())),
             active_connection: Arc::new(RwLock::new(None)),
+            mock_allowed: allow_mock,
         };
 
-        registry.register_builtin_providers();
+        registry.register_builtin_providers(allow_mock);
         registry
     }
 
@@ -191,6 +233,17 @@ impl RouterRegistry {
     ) -> Result<RouterIdentity, AdminError> {
         let ep = endpoint.into();
         // Verify provider descriptor exists
+        // Mock provider is never connectable in a registry that did not allow it, even if a
+        // descriptor was registered manually. This must use the registry's own decision rather
+        // than re-reading the environment: `with_mock_policy(ip, true)` promises a connectable
+        // mock provider, and a default registry keeps the environment-wide gate.
+        if provider_id == "mock" && !self.mock_allowed {
+            return Err(AdminError::UnsupportedOperation(format!(
+                "Mock router provider is disabled in this environment. Set {}=1 to enable it for testing/lab use.",
+                MOCK_PROVIDER_OPT_IN_ENV
+            )));
+        }
+
         let desc = {
             let descs = self.descriptors.read().unwrap();
             descs.get(provider_id).cloned().ok_or_else(|| {
@@ -201,8 +254,25 @@ impl RouterRegistry {
             })?
         };
 
+        if provider_id != "mock" && provider.name().contains("Mock") {
+            return Err(AdminError::UnsupportedOperation(format!(
+                "Cannot connect mock provider '{}' under non-mock descriptor '{}'",
+                provider.name(),
+                provider_id
+            )));
+        }
+
         // Query and verify router identity
         let identity = provider.detect_identity()?;
+
+        // A provider that can resolve identity but not authenticate must never be registered:
+        // every later operation would otherwise run against an unverified administrative session.
+        if !provider.is_authenticated() {
+            return Err(AdminError::AuthenticationFailed(format!(
+                "Router provider '{}' did not establish an authenticated administrative session; refusing to connect. Verify credentials and retry.",
+                desc.id
+            )));
+        }
 
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -227,16 +297,62 @@ impl RouterRegistry {
         *guard = None;
     }
 
+    /// Rejects a successful read or policy operation when the provider's administrative session
+    /// is no longer authenticated, so stale or unauthenticated data cannot drive safety decisions
+    /// and a lapsed session cannot report a mutation it did not perform.
+    fn require_authenticated_session(conn: &ActiveConnection) -> Result<(), AdminError> {
+        if conn.provider.is_authenticated() {
+            Ok(())
+        } else {
+            Err(AdminError::AuthenticationFailed(format!(
+                "Active router provider '{}' is not authenticated; reconnect before using this router session.",
+                conn.provider_id
+            )))
+        }
+    }
+
     /// Validates that target scope does not isolate the controller or router management plane
     pub fn validate_scope_safety(&self, scope: &PolicyScope) -> Result<(), AdminError> {
         let controller_ip = *self.controller_ip.read().unwrap();
+        // The connected router's verified address is authoritative for lockout prevention:
+        // `gateway_ip` comes from the local route table and can be stale or name a different
+        // device than the one being administered (secondary management IP, NAT, VLAN).
+        let router_management_ip = self
+            .active_connection
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|conn| conn.identity.ip)
+            // An unspecified identity means "not known", which must not match anything.
+            .filter(|ip| !ip.is_unspecified());
         match scope {
             PolicyScope::SpecificTargets(targets) => {
+                // An empty target list is not a safe no-op: it reaches the provider with no
+                // address to protect, and the derivation cannot prove anything about it.
+                if targets.is_empty() {
+                    return Err(AdminError::ScopeViolation(
+                        "Target list cannot be empty for per-device access policy.".into(),
+                    ));
+                }
                 for target in targets {
+                    // 0.0.0.0 expands to "any address" in iptables/ipset rules, which includes
+                    // the router's own management plane.
+                    if target.is_unspecified() {
+                        return Err(AdminError::LockoutPrevented(format!(
+                            "Target IP '{}' is unspecified and matches any address, including the router management plane; operation halted to prevent administrative lockout",
+                            target
+                        )));
+                    }
                     if *target == self.gateway_ip {
                         return Err(AdminError::LockoutPrevented(format!(
                             "Target IP '{}' matches the router gateway management interface ({}); operation halted to prevent administrative lockout",
                             target, self.gateway_ip
+                        )));
+                    }
+                    if router_management_ip == Some(*target) {
+                        return Err(AdminError::LockoutPrevented(format!(
+                            "Target IP '{}' matches the connected router's verified management address; operation halted to prevent administrative lockout",
+                            target
                         )));
                     }
                     if let Some(ctrl_ip) = controller_ip {
@@ -260,6 +376,9 @@ impl RouterRegistry {
     pub fn check_duplicate_policy(&self, scope: &PolicyScope) -> Result<(), AdminError> {
         if let Some(conn) = self.active_connection.read().unwrap().as_ref() {
             let active_policies = conn.provider.query_active_policies()?;
+            // A duplicate verdict is only meaningful if the session that produced the policy list
+            // is still authenticated; `apply_policy` relies on this immediately before mutating.
+            Self::require_authenticated_session(conn)?;
             for p in active_policies {
                 if &p.scope == scope && p.lifecycle_state == PolicyLifecycleState::Active {
                     return Err(AdminError::DuplicatePolicy(format!(
@@ -272,7 +391,7 @@ impl RouterRegistry {
         Ok(())
     }
 
-    fn register_builtin_providers(&self) {
+    fn register_builtin_providers(&self, allow_mock: bool) {
         // 1. OpenWrt HTTP JSON-RPC
         self.register_descriptor(ProviderDescriptor::new(
             "openwrt-http",
@@ -393,29 +512,31 @@ impl RouterRegistry {
             },
         ));
 
-        // 6. Mock In-Memory Provider
-        self.register_descriptor(ProviderDescriptor::new(
-            "mock",
-            "Mock Router Provider",
-            "Rustrict Mock",
-            "Internal In-Memory Simulation",
-            0,
-            "Deterministic test provider simulating router state, firewall rules, and autonomous expiry without live hardware.",
-            "Simulated (In-memory clock expiry)",
-            RouterCapabilityMatrix {
-                read_only_discovery: CapabilityClassification::Implemented,
-                host_inventory: CapabilityClassification::Implemented,
-                device_identification_interface_type: CapabilityClassification::Implemented,
-                ipv4_policy_enforcement: CapabilityClassification::Implemented,
-                ipv6_policy_enforcement: CapabilityClassification::Implemented,
-                per_device_access_policy: CapabilityClassification::Implemented,
-                network_wide_access_policy: CapabilityClassification::Implemented,
-                authenticated_admin_interfaces: CapabilityClassification::Implemented,
-                timed_policy_auto_recovery: CapabilityClassification::Implemented,
-                persistence_after_app_exit: CapabilityClassification::Implemented,
-                persistence_after_host_shutdown: CapabilityClassification::Implemented,
-            },
-        ));
+        // 6. Mock In-Memory Provider (test/lab only)
+        if allow_mock {
+            self.register_descriptor(ProviderDescriptor::new(
+                "mock",
+                "Mock Router Provider",
+                "Rustrict Mock",
+                "Internal In-Memory Simulation",
+                0,
+                "Deterministic test provider simulating router state, firewall rules, and autonomous expiry without live hardware.",
+                "Simulated (In-memory clock expiry)",
+                RouterCapabilityMatrix {
+                    read_only_discovery: CapabilityClassification::Implemented,
+                    host_inventory: CapabilityClassification::Implemented,
+                    device_identification_interface_type: CapabilityClassification::Implemented,
+                    ipv4_policy_enforcement: CapabilityClassification::Implemented,
+                    ipv6_policy_enforcement: CapabilityClassification::Implemented,
+                    per_device_access_policy: CapabilityClassification::Implemented,
+                    network_wide_access_policy: CapabilityClassification::Implemented,
+                    authenticated_admin_interfaces: CapabilityClassification::Implemented,
+                    timed_policy_auto_recovery: CapabilityClassification::Implemented,
+                    persistence_after_app_exit: CapabilityClassification::Implemented,
+                    persistence_after_host_shutdown: CapabilityClassification::Implemented,
+                },
+            ));
+        }
     }
 }
 
@@ -432,7 +553,9 @@ impl RouterAdminProvider for RouterRegistry {
                     .into(),
             )
         })?;
-        conn.provider.detect_identity()
+        let identity = conn.provider.detect_identity()?;
+        Self::require_authenticated_session(conn)?;
+        Ok(identity)
     }
 
     fn inspect_capabilities(&self) -> RouterCapabilityMatrix {
@@ -465,6 +588,7 @@ impl RouterAdminProvider for RouterRegistry {
             )
         })?;
         let policies = conn.provider.query_active_policies()?;
+        Self::require_authenticated_session(conn)?;
         let enriched = policies
             .into_iter()
             .map(|mut p| {
@@ -510,6 +634,24 @@ impl RouterAdminProvider for RouterRegistry {
             }
         }
 
+        // Derive management-plane safety from the rule shape the provider actually applies
+        // and the target set, refusing any scope whose rules could cut off the router's own
+        // management plane. This mirrors `PolicyExecutionEngine::apply_policy`; the registry
+        // must not be a less-safe path just because it also implements `RouterAdminProvider`.
+        let plan = conn.provider.plan_operation(req)?;
+        if !plan.management_plane_safe {
+            return Err(AdminError::LockoutPrevented(match &req.scope {
+                PolicyScope::NetworkWide => format!(
+                    "Network-wide policy rejected for provider '{}': management plane safety could not be proven (lockout risk). Use per-device scope (SpecificTargets) instead.",
+                    conn.provider_id
+                ),
+                PolicyScope::SpecificTargets(_) => format!(
+                    "Per-device policy rejected for provider '{}': management plane safety could not be proven for the target set (lockout risk). Check that no target is the router's management address.",
+                    conn.provider_id
+                ),
+            }));
+        }
+
         self.check_duplicate_policy(&req.scope)?;
         let mut status = conn.provider.apply_policy(req)?;
         if status.provider_name.is_none() {
@@ -529,7 +671,9 @@ impl RouterAdminProvider for RouterRegistry {
                     .into(),
             )
         })?;
-        conn.provider.resume_policy(scope)
+        let resumed = conn.provider.resume_policy(scope)?;
+        Self::require_authenticated_session(conn)?;
+        Ok(resumed)
     }
 
     fn reconcile_policies(&self) -> Result<Vec<ActivePolicyStatus>, AdminError> {
@@ -540,7 +684,9 @@ impl RouterAdminProvider for RouterRegistry {
                     .into(),
             )
         })?;
-        conn.provider.reconcile_policies()
+        let policies = conn.provider.reconcile_policies()?;
+        Self::require_authenticated_session(conn)?;
+        Ok(policies)
     }
 
     fn adjust_policy_duration(
@@ -567,7 +713,9 @@ impl RouterAdminProvider for RouterRegistry {
             }
         }
 
+        Self::require_authenticated_session(conn)?;
         let mut status = conn.provider.adjust_policy_duration(scope, new_duration)?;
+        Self::require_authenticated_session(conn)?;
         if status.provider_name.is_none() {
             status.provider_name = Some(conn.provider.name().to_string());
         }
@@ -585,7 +733,10 @@ impl RouterAdminProvider for RouterRegistry {
                     .into(),
             )
         })?;
-        conn.provider.resume_all()
+        Self::require_authenticated_session(conn)?;
+        let resumed = conn.provider.resume_all()?;
+        Self::require_authenticated_session(conn)?;
+        Ok(resumed)
     }
 
     fn list_devices(
@@ -600,9 +751,89 @@ impl RouterAdminProvider for RouterRegistry {
         })?;
         let res = conn.provider.list_devices();
         if res.is_ok() {
+            Self::require_authenticated_session(conn)?;
             drop(guard);
             self.touch_contact();
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod mock_gate_tests {
+    use super::*;
+    use crate::gateway::admin::{AdminError, MockRouterAdminProvider};
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    #[test]
+    fn mock_provider_gate_truth_table() {
+        assert!(mock_provider_gate(true, None));
+        assert!(mock_provider_gate(true, Some("no")));
+        assert!(mock_provider_gate(false, Some("1")));
+        assert!(mock_provider_gate(false, Some("true")));
+        assert!(mock_provider_gate(false, Some("  Yes  ")));
+        assert!(!mock_provider_gate(false, None));
+        assert!(!mock_provider_gate(false, Some("0")));
+        assert!(!mock_provider_gate(false, Some("false")));
+        assert!(!mock_provider_gate(false, Some("maybe")));
+    }
+
+    #[test]
+    fn mock_provider_closed_gate_not_registered() {
+        let ip = Ipv4Addr::new(192, 168, 1, 1);
+        let reg = RouterRegistry::with_mock_policy(ip, false);
+        assert!(!reg.list_providers().iter().any(|p| p.id == "mock"));
+        assert!(reg.get_descriptor("mock").is_none());
+        let provider = Arc::new(MockRouterAdminProvider::new(ip));
+        let err = reg
+            .connect("mock", provider, "internal://mock")
+            .unwrap_err();
+        match err {
+            AdminError::UnsupportedOperation(msg) => {
+                assert!(msg.contains("RUSTRICT_ALLOW_MOCK_PROVIDER"));
+            }
+            other => panic!("{:?}", other),
+        }
+    }
+
+    #[test]
+    fn mock_provider_registry_gate_is_not_bypassed_by_manual_descriptor() {
+        let ip = Ipv4Addr::new(192, 168, 1, 1);
+        // The environment-wide gate is open inside a cargo test binary. The registry's own
+        // closed decision must still win, otherwise `with_mock_policy(ip, false)` is meaningless.
+        let open = RouterRegistry::with_mock_policy(ip, true);
+        let desc = open.get_descriptor("mock").expect("mock descriptor");
+        let closed = RouterRegistry::with_mock_policy(ip, false);
+        closed.register_descriptor(desc);
+
+        let provider = Arc::new(MockRouterAdminProvider::new(ip));
+        let err = closed
+            .connect("mock", provider, "internal://mock")
+            .unwrap_err();
+        assert!(matches!(err, AdminError::UnsupportedOperation(_)));
+        assert!(!closed.is_connected());
+    }
+
+    #[test]
+    fn mock_provider_open_gate_registered_and_connectable() {
+        let ip = Ipv4Addr::new(192, 168, 1, 1);
+        let reg = RouterRegistry::with_mock_policy(ip, true);
+        assert!(reg.list_providers().iter().any(|p| p.id == "mock"));
+        let provider = Arc::new(MockRouterAdminProvider::new(ip));
+        let id = reg.connect("mock", provider, "internal://mock").unwrap();
+        assert_eq!(id.ip, ip);
+    }
+
+    #[test]
+    fn non_mock_descriptor_rejects_mock_provider_instance() {
+        let ip = Ipv4Addr::new(192, 168, 1, 1);
+        let reg = RouterRegistry::with_mock_policy(ip, false);
+        let provider = Arc::new(MockRouterAdminProvider::new(ip));
+        let err = reg
+            .connect("openwrt-http", provider, "https://192.168.1.1:443/ubus")
+            .unwrap_err();
+        assert!(matches!(err, AdminError::UnsupportedOperation(_)));
+        assert!(!reg.is_connected());
     }
 }
