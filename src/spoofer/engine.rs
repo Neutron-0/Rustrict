@@ -1,5 +1,5 @@
 use parking_lot::RwLock;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -24,6 +24,16 @@ use crate::types::{Host, HostStatus, MacAddress};
 /// preventing the blocked victim's packet flood from saturating the local host's adapter.
 pub const BLACKHOLE_MAC: MacAddress = MacAddress([0x02, 0xbf, 0x00, 0x00, 0x00, 0x01]);
 
+/// Sends one poisoning frame, returning the error text when the send fails.
+///
+/// Callers aggregate failures over a whole sweep before logging, because a broken Npcap
+/// install or a detached adapter makes every frame fail at the refresh cadence (up to eight
+/// frames per host per cycle). Discarding these errors silently would leave the device list
+/// showing `Blocked`/`Limited` long after poisoning stopped working.
+fn send_poison_frame(sender: &RawL2Sender, frame: &[u8]) -> Result<(), String> {
+    sender.send_frame(frame).map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpooferMode {
     /// MITM kernel drop: Victims send traffic to local host MAC, dropped by WinDivert kernel filter
@@ -39,6 +49,8 @@ pub struct ArpSpoofer {
     gateway_ip: Ipv4Addr,
     gateway_mac: MacAddress,
     targets: Arc<RwLock<HashMap<Ipv4Addr, Host>>>,
+    excluded_ips: Arc<RwLock<HashSet<Ipv4Addr>>>,
+    excluded_macs: Arc<RwLock<HashSet<MacAddress>>>,
     running: Arc<AtomicBool>,
     mode: Arc<RwLock<SpooferMode>>,
     worker_handle: Arc<parking_lot::Mutex<Option<thread::JoinHandle<()>>>>,
@@ -58,6 +70,8 @@ impl ArpSpoofer {
             gateway_ip,
             gateway_mac,
             targets: Arc::new(RwLock::new(HashMap::new())),
+            excluded_ips: Arc::new(RwLock::new(HashSet::new())),
+            excluded_macs: Arc::new(RwLock::new(HashSet::new())),
             running: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(RwLock::new(SpooferMode::Mitm)),
             worker_handle: Arc::new(parking_lot::Mutex::new(None)),
@@ -78,6 +92,8 @@ impl ArpSpoofer {
             gateway_ip,
             gateway_mac,
             targets: Arc::new(RwLock::new(HashMap::new())),
+            excluded_ips: Arc::new(RwLock::new(HashSet::new())),
+            excluded_macs: Arc::new(RwLock::new(HashSet::new())),
             running: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(RwLock::new(SpooferMode::Mitm)),
             worker_handle: Arc::new(parking_lot::Mutex::new(None)),
@@ -106,6 +122,8 @@ impl ArpSpoofer {
             gateway_ip,
             gateway_mac,
             targets: Arc::new(RwLock::new(HashMap::new())),
+            excluded_ips: Arc::new(RwLock::new(HashSet::new())),
+            excluded_macs: Arc::new(RwLock::new(HashSet::new())),
             running: Arc::new(AtomicBool::new(false)),
             mode: Arc::new(RwLock::new(SpooferMode::Mitm)),
             worker_handle: Arc::new(parking_lot::Mutex::new(None)),
@@ -139,6 +157,11 @@ impl ArpSpoofer {
         self.targets.read().len()
     }
 
+    pub fn set_exclusions(&self, ips: HashSet<Ipv4Addr>, macs: HashSet<MacAddress>) {
+        *self.excluded_ips.write() = ips;
+        *self.excluded_macs.write() = macs;
+    }
+
     pub fn add(&self, host: Host) -> Result<(), String> {
         if self.sender.read().is_none() {
             return Err(
@@ -146,8 +169,26 @@ impl ArpSpoofer {
                     .into(),
             );
         }
+        if self.gateway_mac.is_zero() || self.local_mac.is_zero() {
+            return Err(
+                "Cannot add target: gateway or local MAC address is unresolved (00:00:00:00:00:00)"
+                    .into(),
+            );
+        }
         if host.ip == self.gateway_ip {
             return Err("Gateway IP cannot be added as a spoofer target".into());
+        }
+        if self.excluded_ips.read().contains(&host.ip) {
+            return Err(format!(
+                "Target IP {} is explicitly excluded from enforcement scope",
+                host.ip
+            ));
+        }
+        if self.excluded_macs.read().contains(&host.mac) {
+            return Err(format!(
+                "Target MAC {} is explicitly excluded from enforcement scope",
+                host.mac
+            ));
         }
         if host.ip.is_unspecified()
             || host.ip.is_loopback()
@@ -231,7 +272,8 @@ impl ArpSpoofer {
             for pass in 0..passes {
                 for host in targets {
                     // Restore host: tell host that gateway is at genuine gateway_mac.
-                    // Ethernet source MAC must be host's local_mac (the transmitting adapter).
+                    // The Ethernet source MAC is the local adapter's MAC (the transmitting
+                    // station), not the gateway's MAC.
                     let pkt_host = craft_arp_reply(
                         host.mac,
                         self.local_mac,
@@ -240,10 +282,16 @@ impl ArpSpoofer {
                         host.ip,
                         host.mac,
                     );
-                    let _ = sender.send_frame(&pkt_host);
+                    if let Err(e) = sender.send_frame(&pkt_host) {
+                        eprintln!(
+                            "[WARN] ARP restoration failed for host {} (target reply): {}",
+                            host.ip, e
+                        );
+                    }
 
                     // Restore gateway: tell gateway that host is at genuine host.mac.
-                    // Ethernet source MAC must be host's local_mac (the transmitting adapter).
+                    // The Ethernet source MAC is the local adapter's MAC (the transmitting
+                    // station), not the host's MAC.
                     let pkt_gw = craft_arp_reply(
                         self.gateway_mac,
                         self.local_mac,
@@ -252,7 +300,12 @@ impl ArpSpoofer {
                         self.gateway_ip,
                         self.gateway_mac,
                     );
-                    let _ = sender.send_frame(&pkt_gw);
+                    if let Err(e) = sender.send_frame(&pkt_gw) {
+                        eprintln!(
+                            "[WARN] ARP restoration failed for host {} (gateway reply): {}",
+                            host.ip, e
+                        );
+                    }
 
                     thread::sleep(per_host_delay);
                 }
@@ -263,14 +316,20 @@ impl ArpSpoofer {
 
             // Probe target hosts to verify restoration
             for host in targets {
+                // Send a directed ARP probe so the target refreshes its gateway
+                // cache entry. The probe frames are sent with the local adapter's
+                // MAC as the sender, so they cannot re-poison the routes we just
+                // restored.
                 let probe = craft_directed_arp_request(
                     host.mac,
                     self.local_mac,
                     self.gateway_ip,
-                    self.local_mac,
+                    self.gateway_mac,
                     host.ip,
                 );
-                let _ = sender.send_frame(&probe);
+                if let Err(e) = sender.send_frame(&probe) {
+                    eprintln!("[WARN] ARP restoration probe failed for {}: {}", host.ip, e);
+                }
             }
         }
     }
@@ -290,6 +349,11 @@ impl ArpSpoofer {
         let gateway_mac = self.gateway_mac;
 
         let handle = thread::spawn(move || {
+            // Failed poisoning sends accumulated across the current outage. Used to report one
+            // warning when sends start failing and one when a full sweep succeeds again,
+            // instead of one line per frame per host.
+            let mut outage_failures: u64 = 0;
+
             while running.load(Ordering::Relaxed) {
                 let hosts: Vec<Host> = targets.read().values().cloned().collect();
                 if hosts.is_empty() {
@@ -317,6 +381,8 @@ impl ArpSpoofer {
                 let is_small_network = num_hosts <= 5;
 
                 let sweep_start = std::time::Instant::now();
+                let mut sweep_failures: u64 = 0;
+                let mut first_failure: Option<String> = None;
 
                 if let Some(ref s) = *sender.read() {
                     for host in &hosts {
@@ -369,9 +435,6 @@ impl ArpSpoofer {
                             host.ip,
                             host.mac,
                         );
-                        let _ = s.send_frame(&pkt_host_req);
-                        let _ = s.send_frame(&pkt_host_reply);
-
                         // 2. Poison Gateway Router: Host IP is at spoof_host_mac.
                         // Transmit directed unicast frames (eth_dst = gateway_mac).
                         let pkt_gw_req = craft_directed_arp_request(
@@ -389,15 +452,28 @@ impl ArpSpoofer {
                             gateway_ip,
                             gateway_mac,
                         );
-                        let _ = s.send_frame(&pkt_gw_req);
-                        let _ = s.send_frame(&pkt_gw_reply);
-
-                        // Dual-burst on Wi-Fi/Ethernet for small/medium target sets to prevent packet drops
-                        if is_small_network {
-                            let _ = s.send_frame(&pkt_host_req);
-                            let _ = s.send_frame(&pkt_host_reply);
-                            let _ = s.send_frame(&pkt_gw_req);
-                            let _ = s.send_frame(&pkt_gw_reply);
+                        // Send the frames for steps 1 and 2. Small/medium target sets get a
+                        // second pass to survive Wi-Fi/Ethernet drops.
+                        let frames: [(&[u8], &str); 4] = [
+                            (&pkt_host_req, "target request"),
+                            (&pkt_host_reply, "target reply"),
+                            (&pkt_gw_req, "gateway request"),
+                            (&pkt_gw_reply, "gateway reply"),
+                        ];
+                        let passes = if is_small_network { 2 } else { 1 };
+                        for pass in 0..passes {
+                            for &(frame, kind) in &frames {
+                                if let Err(err) = send_poison_frame(s, frame) {
+                                    sweep_failures += 1;
+                                    first_failure.get_or_insert_with(|| {
+                                        if pass == 0 {
+                                            format!("host {} ({}): {}", host.ip, kind, err)
+                                        } else {
+                                            format!("host {} ({} burst): {}", host.ip, kind, err)
+                                        }
+                                    });
+                                }
+                            }
                         }
 
                         // Micro-pace between consecutive hosts if in large target mode
@@ -405,6 +481,27 @@ impl ArpSpoofer {
                             thread::sleep(per_host_delay);
                         }
                     }
+                }
+
+                // Report poisoning-send health once per sweep: one warning when an outage
+                // starts and one when a whole sweep succeeds again. Deciding per sweep (rather
+                // than resetting on the first successful frame) keeps one recovering host from
+                // masking another host that is still failing.
+                if sweep_failures > 0 {
+                    if outage_failures == 0 {
+                        eprintln!(
+                            "[WARN] ARP poisoning send failed ({} frame(s) this sweep, first: {}). Devices still show as Blocked/Limited but are no longer being poisoned; check that Npcap is installed and the adapter link is up.",
+                            sweep_failures,
+                            first_failure.as_deref().unwrap_or("unknown")
+                        );
+                    }
+                    outage_failures += sweep_failures;
+                } else if outage_failures > 0 {
+                    eprintln!(
+                        "[WARN] ARP poisoning sends are succeeding again after {} failed send(s); traffic control is effective again.",
+                        outage_failures
+                    );
+                    outage_failures = 0;
                 }
 
                 // Sleep the remainder of target_cycle in responsive 20ms chunks
@@ -429,5 +526,50 @@ impl Drop for ArpSpoofer {
         if Arc::strong_count(&self.owner_token) <= 1 {
             self.stop();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spoofer_add_rejects_excluded_ip_and_mac() {
+        let local_mac = MacAddress([0x00, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        let gw_ip = Ipv4Addr::new(192, 168, 1, 1);
+        let gw_mac = MacAddress([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+        let spoofer = ArpSpoofer::new_with_dummy_sender_for_testing(local_mac, gw_ip, gw_mac);
+
+        let excluded_ip = Ipv4Addr::new(192, 168, 1, 50);
+        let excluded_mac = MacAddress([0x02, 0x11, 0x22, 0x33, 0x44, 0x66]);
+        let mut ips = HashSet::new();
+        ips.insert(excluded_ip);
+        let mut macs = HashSet::new();
+        macs.insert(excluded_mac);
+        spoofer.set_exclusions(ips, macs);
+
+        let host_by_ip = Host::new(
+            1,
+            excluded_ip,
+            MacAddress([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]),
+            "excluded-ip".to_string(),
+            "TestVendor".to_string(),
+        );
+        let err_ip = spoofer.add(host_by_ip).unwrap_err();
+        assert!(err_ip.contains("excluded"), "Unexpected error: {}", err_ip);
+
+        let host_by_mac = Host::new(
+            2,
+            Ipv4Addr::new(192, 168, 1, 51),
+            excluded_mac,
+            "excluded-mac".to_string(),
+            "TestVendor".to_string(),
+        );
+        let err_mac = spoofer.add(host_by_mac).unwrap_err();
+        assert!(
+            err_mac.contains("excluded"),
+            "Unexpected error: {}",
+            err_mac
+        );
     }
 }

@@ -143,8 +143,10 @@ impl RawL2Sender {
             });
         }
 
-        // Fallback 2: Enumerate all Npcap adapters using pcap_findalldevs safely
-        // Strictly verify adapter name or description matches iface_name to prevent binding wrong adapters
+        // Fallback 2: Enumerate all Npcap adapters using pcap_findalldevs safely.
+        // Strictly verify adapter name or description matches iface_name to prevent
+        // binding the wrong adapter. Prefer an exact adapter-name match; fall back to
+        // containment only when no exact match exists.
         let find_name = CString::new("pcap_findalldevs").unwrap();
         let find_addr = unsafe {
             windows_sys::Win32::System::LibraryLoader::GetProcAddress(
@@ -168,48 +170,82 @@ impl RawL2Sender {
 
             if unsafe { find_fn(&mut alldevs, errbuf.as_mut_ptr()) } == 0 && !alldevs.is_null() {
                 let mut curr = alldevs;
-                let mut found_handle = std::ptr::null_mut();
                 let clean_iface = iface_name
                     .trim_start_matches(r"\Device\NPF_")
                     .to_lowercase();
+
+                // Collect candidates so we can prefer an exact match.
+                struct Candidate {
+                    dev_name_ptr: *const i8,
+                    exact: bool,
+                }
+                let mut candidates: Vec<Candidate> = Vec::new();
 
                 while !curr.is_null() {
                     let dev_name_ptr = unsafe { (*curr).name };
                     let desc_ptr = unsafe { (*curr).description };
 
+                    let mut exact = false;
                     let mut matches = false;
                     if !dev_name_ptr.is_null() {
                         let dev_s = unsafe { std::ffi::CStr::from_ptr(dev_name_ptr) }
                             .to_string_lossy()
                             .to_lowercase();
-                        if !clean_iface.is_empty()
-                            && (dev_s.contains(&clean_iface)
-                                || clean_iface.contains(dev_s.trim_start_matches(r"\device\npf_")))
-                        {
-                            matches = true;
+                        if !clean_iface.is_empty() {
+                            // Prefer exact adapter name (ignoring the NPF_ prefix and case).
+                            let dev_stripped =
+                                dev_s.trim_start_matches(r"\device\npf_").to_lowercase();
+                            exact = dev_stripped == clean_iface;
+                            matches = exact || dev_s.contains(&clean_iface);
                         }
                     }
                     if !matches && !desc_ptr.is_null() {
                         let desc_s = unsafe { std::ffi::CStr::from_ptr(desc_ptr) }
                             .to_string_lossy()
                             .to_lowercase();
-                        if !clean_iface.is_empty()
-                            && (desc_s.contains(&clean_iface) || clean_iface.contains(&desc_s))
-                        {
-                            matches = true;
+                        if !clean_iface.is_empty() {
+                            exact = desc_s == clean_iface;
+                            matches = exact || desc_s.contains(&clean_iface);
                         }
                     }
 
                     if matches && !dev_name_ptr.is_null() {
-                        let dev_h =
-                            unsafe { open_fn(dev_name_ptr, 65535, 1, 1000, errbuf.as_mut_ptr()) };
-                        if !dev_h.is_null() {
-                            found_handle = dev_h;
-                            break;
-                        }
+                        candidates.push(Candidate {
+                            dev_name_ptr,
+                            exact,
+                        });
                     }
                     curr = unsafe { (*curr).next };
                 }
+
+                // Prefer an exact adapter-name or description match; if none, only accept an
+                // unambiguous single substring match so we never bind the wrong NIC.
+                let exact_match = candidates.iter().find(|c| c.exact);
+                let chosen = if let Some(m) = exact_match {
+                    Some(m)
+                } else if candidates.len() == 1 {
+                    candidates.first()
+                } else {
+                    None
+                };
+
+                let open_result = if let Some(candidate) = chosen {
+                    let dev_h = unsafe {
+                        open_fn(candidate.dev_name_ptr, 65535, 1, 1000, errbuf.as_mut_ptr())
+                    };
+                    if !dev_h.is_null() {
+                        Some(Self {
+                            handle: dev_h,
+                            send_fn,
+                            close_fn,
+                            h_module,
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 if let Some(free_fn) = free_fn_opt {
                     unsafe {
@@ -217,13 +253,19 @@ impl RawL2Sender {
                     }
                 }
 
-                if !found_handle.is_null() {
-                    return Ok(Self {
-                        handle: found_handle,
-                        send_fn,
-                        close_fn,
-                        h_module,
-                    });
+                if let Some(sender) = open_result {
+                    return Ok(sender);
+                }
+
+                if exact_match.is_none() && candidates.len() > 1 {
+                    unsafe {
+                        crate::platform::free_library(h_module);
+                    }
+                    return Err(format!(
+                        "Ambiguous Npcap adapter match for '{}': {} candidate interfaces matched; pass the exact adapter GUID or full description",
+                        iface_name,
+                        candidates.len()
+                    ));
                 }
             }
         }
