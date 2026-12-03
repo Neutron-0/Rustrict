@@ -62,6 +62,11 @@ impl PassiveIdentitySniffer {
         self.arp_alerts.lock().clone()
     }
 
+    pub fn drain_arp_alerts(&self) -> Vec<crate::defense::ArpAlert> {
+        let mut guard = self.arp_alerts.lock();
+        std::mem::take(&mut *guard)
+    }
+
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
@@ -173,15 +178,20 @@ fn run_passive_loop(
             let pkt_slice = unsafe { std::slice::from_raw_parts(data_ptr, caplen) };
 
             if let Some((ip, mac, hostname)) = parse_dhcp_or_broadcast(pkt_slice) {
-                entries.write().insert(ip, (mac, hostname));
+                let mut map = entries.write();
+                // Bound the unauthenticated identity table so a rogue DHCP/ARP
+                // sender cannot inflate it without limit.
+                if map.len() < 4096 || map.contains_key(&ip) {
+                    map.insert(ip, (mac, hostname));
+                }
             }
 
-            if let Some((ip, mac)) = parse_arp_packet(pkt_slice) {
+            if let Some((ip, mac, opcode)) = parse_arp_packet(pkt_slice) {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs();
-                if let Some(alert) = arp_detector.process_arp_entry(ip, mac, now) {
+                if let Some(alert) = arp_detector.process_arp_packet(ip, mac, opcode, now) {
                     let mut alerts = arp_alerts.lock();
                     if alerts.len() >= 100 {
                         alerts.remove(0);
@@ -199,7 +209,7 @@ fn run_passive_loop(
 }
 
 /// Parses ARP frame to detect sender IP and sender MAC address mappings.
-pub fn parse_arp_packet(data: &[u8]) -> Option<(Ipv4Addr, MacAddress)> {
+pub fn parse_arp_packet(data: &[u8]) -> Option<(Ipv4Addr, MacAddress, u16)> {
     if data.len() < 42 {
         return None;
     }
@@ -214,12 +224,13 @@ pub fn parse_arp_packet(data: &[u8]) -> Option<(Ipv4Addr, MacAddress)> {
     if htype != 1 || ptype != 0x0800 || hlen != 6 || plen != 4 {
         return None;
     }
+    let opcode = u16::from_be_bytes([data[20], data[21]]);
     let sender_mac = MacAddress([data[22], data[23], data[24], data[25], data[26], data[27]]);
     let sender_ip = Ipv4Addr::new(data[28], data[29], data[30], data[31]);
     if sender_ip.is_unspecified() || sender_mac.is_zero() || sender_mac.is_broadcast() {
         return None;
     }
-    Some((sender_ip, sender_mac))
+    Some((sender_ip, sender_mac, opcode))
 }
 
 /// Parses DHCP Option 12 (Host Name) or NetBIOS Host Announcements

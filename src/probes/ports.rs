@@ -160,6 +160,49 @@ fn read_banner_loop<R: Read>(mut stream: R, max_bytes: usize, timeout: Duration)
     }
 }
 
+/// Reads a bounded HTTP header block (status line plus headers).
+fn read_http_headers(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Option<String> {
+    let _ = stream.set_read_timeout(Some(timeout));
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 512];
+    let start = std::time::Instant::now();
+
+    loop {
+        if start.elapsed() >= timeout || buf.len() >= max_bytes {
+            break;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if !buf.is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => break,
+        }
+    }
+
+    if buf.is_empty() {
+        None
+    } else {
+        Some(String::from_utf8_lossy(&buf).to_string())
+    }
+}
+
 pub fn probe_tcp_port(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<ServiceEntry> {
     let addr = SocketAddr::V4(SocketAddrV4::new(ip, port));
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
@@ -176,7 +219,7 @@ pub fn probe_tcp_port(ip: Ipv4Addr, port: u16, timeout: Duration) -> Option<Serv
         let req =
             b"HEAD / HTTP/1.0\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)\r\n\r\n";
         if stream.write_all(req).is_ok() {
-            if let Some(resp) = read_banner_loop(&mut stream, 1024, Duration::from_millis(600)) {
+            if let Some(resp) = read_http_headers(&mut stream, 2048, Duration::from_millis(600)) {
                 for line in resp.lines() {
                     if line.to_ascii_lowercase().starts_with("server:") {
                         banner = Some(line.trim().to_string());

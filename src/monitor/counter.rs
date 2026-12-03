@@ -7,17 +7,30 @@ use std::time::Instant;
 
 use crate::types::{BitRate, ByteValue};
 
-#[derive(Default)]
 pub struct HostTrafficStats {
     pub bytes_sent: AtomicU64,
     pub bytes_recv: AtomicU64,
     pub total_bytes_sent: AtomicU64,
     pub total_bytes_recv: AtomicU64,
+    /// Per-host sample clock so concurrent readers cannot reset each other's
+    /// interval and report near-zero rates.
+    last_sampled: parking_lot::Mutex<Instant>,
+}
+
+impl Default for HostTrafficStats {
+    fn default() -> Self {
+        Self {
+            bytes_sent: AtomicU64::new(0),
+            bytes_recv: AtomicU64::new(0),
+            total_bytes_sent: AtomicU64::new(0),
+            total_bytes_recv: AtomicU64::new(0),
+            last_sampled: parking_lot::Mutex::new(Instant::now()),
+        }
+    }
 }
 
 pub struct BandwidthMeter {
     stats: Arc<RwLock<HashMap<Ipv4Addr, Arc<HostTrafficStats>>>>,
-    last_sample: RwLock<Instant>,
 }
 
 impl Default for BandwidthMeter {
@@ -30,7 +43,6 @@ impl BandwidthMeter {
     pub fn new() -> Self {
         Self {
             stats: Arc::new(RwLock::new(HashMap::new())),
-            last_sample: RwLock::new(Instant::now()),
         }
     }
 
@@ -46,40 +58,36 @@ impl BandwidthMeter {
     }
 
     pub fn record_packet(&self, src_ip: Ipv4Addr, dst_ip: Ipv4Addr, len: u64) {
-        {
-            let map = self.stats.read();
-            if let (Some(src_stats), Some(dst_stats)) = (map.get(&src_ip), map.get(&dst_ip)) {
-                src_stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
-                src_stats.total_bytes_sent.fetch_add(len, Ordering::Relaxed);
-                dst_stats.bytes_recv.fetch_add(len, Ordering::Relaxed);
-                dst_stats.total_bytes_recv.fetch_add(len, Ordering::Relaxed);
-                return;
-            }
+        // Only account traffic involving an already-registered managed host.
+        // Auto-inserting both endpoints made the map grow without bound on any
+        // unmanaged traffic the observer happened to see.
+        let map = self.stats.read();
+        let src_stats = map.get(&src_ip);
+        let dst_stats = map.get(&dst_ip);
+        if src_stats.is_none() && dst_stats.is_none() {
+            return;
         }
-        let mut map = self.stats.write();
-        let src_stats = map
-            .entry(src_ip)
-            .or_insert_with(|| Arc::new(HostTrafficStats::default()));
-        src_stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
-        src_stats.total_bytes_sent.fetch_add(len, Ordering::Relaxed);
-
-        let dst_stats = map
-            .entry(dst_ip)
-            .or_insert_with(|| Arc::new(HostTrafficStats::default()));
-        dst_stats.bytes_recv.fetch_add(len, Ordering::Relaxed);
-        dst_stats.total_bytes_recv.fetch_add(len, Ordering::Relaxed);
+        if let Some(stats) = src_stats {
+            stats.bytes_sent.fetch_add(len, Ordering::Relaxed);
+            stats.total_bytes_sent.fetch_add(len, Ordering::Relaxed);
+        }
+        if let Some(stats) = dst_stats {
+            stats.bytes_recv.fetch_add(len, Ordering::Relaxed);
+            stats.total_bytes_recv.fetch_add(len, Ordering::Relaxed);
+        }
     }
 
     pub fn sample_rates(&self) -> HashMap<Ipv4Addr, (BitRate, BitRate, ByteValue, ByteValue)> {
-        let now = Instant::now();
-        let mut last = self.last_sample.write();
-        let elapsed = (now - *last).as_secs_f64().max(0.001);
-        *last = now;
-
         let map = self.stats.read();
         let mut results = HashMap::new();
 
         for (&ip, stats) in map.iter() {
+            let mut last = stats.last_sampled.lock();
+            let now = Instant::now();
+            let elapsed = (now - *last).as_secs_f64().max(0.001);
+            *last = now;
+            drop(last);
+
             let sent = stats.bytes_sent.swap(0, Ordering::Relaxed);
             let recv = stats.bytes_recv.swap(0, Ordering::Relaxed);
             let total_sent = stats.total_bytes_sent.load(Ordering::Relaxed);

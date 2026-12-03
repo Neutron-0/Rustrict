@@ -14,10 +14,15 @@ pub fn query_llmnr(ip: Ipv4Addr) -> Option<String> {
         octets[3], octets[2], octets[1], octets[0]
     );
 
+    // Randomise the transaction ID; the fixed value made any off-path reply
+    // indistinguishable from the real answer.
+    let mut id_bytes = [0u8; 2];
+    getrandom::getrandom(&mut id_bytes).ok()?;
+
     let mut packet = Vec::with_capacity(128);
     // Header
+    packet.extend_from_slice(&id_bytes);
     packet.extend_from_slice(&[
-        0x12, 0x34, // ID
         0x00, 0x00, // Standard Query
         0x00, 0x01, // Questions: 1
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -34,13 +39,57 @@ pub fn query_llmnr(ip: Ipv4Addr) -> Option<String> {
     socket.send_to(&packet, target).ok()?;
 
     let mut buf = [0u8; 1024];
-    if let Ok((len, _)) = socket.recv_from(&mut buf) {
-        if len > 12 {
+    if let Ok((len, src)) = socket.recv_from(&mut buf) {
+        // Bind the answer to the host we queried, to our transaction ID, and to
+        // the PTR question we asked. Without this any LAN host could answer
+        // first and rename a device in the operator's inventory.
+        if len > 12
+            && src.ip() == ip
+            && buf[0] == id_bytes[0]
+            && buf[1] == id_bytes[1]
+            && question_matches(&buf[..len], &ptr_name)
+        {
             return parse_llmnr_response(&buf[..len]);
         }
     }
 
     None
+}
+
+/// Verifies that the first question is the PTR query that was sent.
+fn question_matches(buf: &[u8], expected_name: &str) -> bool {
+    if buf.len() < 12 {
+        return false;
+    }
+    let qdcount = u16::from_be_bytes([buf[4], buf[5]]);
+    if qdcount == 0 {
+        return false;
+    }
+
+    let mut offset = 12;
+    let mut labels = Vec::new();
+    while offset < buf.len() {
+        let len = buf[offset] as usize;
+        if len == 0 {
+            offset += 1;
+            break;
+        }
+        if (len & 0xc0) == 0xc0 {
+            return false;
+        }
+        offset += 1;
+        if offset + len > buf.len() {
+            return false;
+        }
+        labels.push(String::from_utf8_lossy(&buf[offset..offset + len]).to_string());
+        offset += len;
+    }
+    if offset + 4 > buf.len() {
+        return false;
+    }
+    let qtype = u16::from_be_bytes([buf[offset], buf[offset + 1]]);
+
+    labels.join(".").eq_ignore_ascii_case(expected_name) && qtype == 12
 }
 
 /// Parses a DNS/LLMNR response buffer and extracts PTR answer hostname

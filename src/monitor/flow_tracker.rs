@@ -78,6 +78,21 @@ impl FlowTracker {
     pub fn record_packet(&mut self, key: &FlowKey, bytes: u64, direction: FlowDirection, now: u64) {
         if self.table.len() >= 4096 {
             self.reap_idle_flows(now);
+            // Idle reaping cannot bound a table that is entirely active (port
+            // scan, NAT churn). Evict the least-recently-seen flows instead of
+            // growing without limit once the cap is reached.
+            while self.table.len() >= 4096 {
+                if let Some(oldest) = self
+                    .table
+                    .iter()
+                    .min_by_key(|(_, (_, stats))| stats.last_seen)
+                    .map(|(key, _)| *key)
+                {
+                    self.table.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
         }
         let (canonical, is_orig) = key.to_canonical();
         let entry = self.table.entry(canonical).or_insert_with(|| {

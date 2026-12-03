@@ -130,6 +130,13 @@ pub fn is_weak_cipher(cipher: u16) -> bool {
         | 0x000A | 0x0013 | 0x0016 // 3DES
         | 0x0001 | 0x0002 // NULL
         | 0x0003 | 0x0006 | 0x0007 // DES / Export
+        // CBC-mode suites that the probe itself offers in its ClientHello.
+        // A server selecting one of these must be reported as weak, otherwise
+        // detection contradicts the report's own remediation advice.
+        | 0x002F | 0x0035 | 0x0032 | 0x0033 | 0x0038 | 0x0039
+        | 0x003C | 0x003D | 0x009C | 0x009D
+        | 0xC009 | 0xC00A | 0xC013 | 0xC014
+        | 0xC023 | 0xC024 | 0xC027 | 0xC028
     )
 }
 

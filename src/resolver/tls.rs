@@ -53,6 +53,23 @@ pub fn probe_tls_certificate(ip: Ipv4Addr) -> Option<String> {
     None
 }
 
+fn parse_der_length(buf: &[u8], offset: usize) -> Option<(usize, usize)> {
+    let first = *buf.get(offset)?;
+    if first < 0x80 {
+        return Some((first as usize, 1));
+    }
+    // Long form: low 7 bits give the number of following length octets.
+    let count = (first & 0x7f) as usize;
+    if count == 0 || count > 4 {
+        return None;
+    }
+    let mut value = 0usize;
+    for i in 0..count {
+        value = (value << 8) | *buf.get(offset + 1 + i)? as usize;
+    }
+    Some((value, 1 + count))
+}
+
 /// Searches a TLS response buffer for the X.509 Common Name OID (2.5.4.3: 0x55, 0x04, 0x03).
 /// Scans in reverse order to prefer the Subject CN (machine hostname) over earlier Issuer CNs (Certificate Authorities).
 pub fn extract_x509_cn(data: &[u8]) -> Option<String> {
@@ -71,13 +88,17 @@ pub fn extract_x509_cn(data: &[u8]) -> Option<String> {
         }
 
         let tag = rem[0];
-        let len = rem[1] as usize;
+        let (len, len_bytes) = match parse_der_length(rem, 1) {
+            Some(v) => v,
+            None => continue,
+        };
+        let str_start = 1 + len_bytes;
 
-        if rem.len() < 2 + len || len == 0 || len > 64 {
+        if rem.len() < str_start + len || len == 0 || len > 256 {
             continue;
         }
 
-        let str_bytes = &rem[2..2 + len];
+        let str_bytes = &rem[str_start..str_start + len];
 
         let parsed = match tag {
             0x13 | 0x0c | 0x16 => {
