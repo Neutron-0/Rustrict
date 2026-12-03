@@ -64,12 +64,17 @@ impl TokenBucket {
         } else {
             let deficit = (bits as f64) - self.tokens;
             let wait_secs = deficit / (self.rate_bps as f64);
-            // Allow queuing delays up to 5.0 seconds before dropping, supporting low rates (50k - 250kbit/s)
+            // Allow queuing delays up to 5.0 seconds before dropping, supporting low rates (50k - 250kbit/s).
             if wait_secs <= 5.0 {
-                // Debit the tokens for the scheduled transmission
+                // Debit even though transmission is deferred: the queued packet still spends
+                // the bandwidth it will use later, so tokens may go negative and the following
+                // packets get proportionally longer waits. Without this debit every packet waits
+                // the same constant amount, which adds latency but never reduces throughput,
+                // i.e. the limiter would not actually limit.
                 self.tokens -= bits as f64;
                 TokenResult::Delay(std::time::Duration::from_secs_f64(wait_secs))
             } else {
+                // Do not debit when dropping — a dropped packet must not spend tokens.
                 TokenResult::Drop
             }
         }

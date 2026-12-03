@@ -31,6 +31,8 @@ pub struct HostLimitRule {
 }
 
 pub type WinDivertCloseFn = unsafe extern "system" fn(handle: *mut std::ffi::c_void) -> i32;
+pub type WinDivertShutdownFn =
+    unsafe extern "system" fn(handle: *mut std::ffi::c_void, how: u32) -> i32;
 
 #[derive(Clone, Copy)]
 pub struct WinDivertHandle(pub *mut std::ffi::c_void);
@@ -38,14 +40,35 @@ unsafe impl Send for WinDivertHandle {}
 unsafe impl Sync for WinDivertHandle {}
 
 pub static QUEUE_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static POLICY_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static LAST_OPENED_FILTER: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
 
 pub fn queue_drop_count() -> u64 {
     QUEUE_DROP_COUNT.load(Ordering::SeqCst)
 }
 
+pub fn policy_drop_count() -> u64 {
+    POLICY_DROP_COUNT.load(Ordering::SeqCst)
+}
+
 pub fn last_opened_filter() -> Option<String> {
     LAST_OPENED_FILTER.lock().clone()
+}
+
+/// Waits for a WinDivert worker to finish, bounded so a worker stuck inside the driver cannot
+/// hang the caller forever. A worker that misses the deadline is detached, not leaked.
+fn join_worker(handle: thread::JoinHandle<()>) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            eprintln!(
+                "[WARN] WinDivert worker did not exit within 2s; detaching it instead of blocking."
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let _ = handle.join();
 }
 
 /// Constructs a targeted WinDivert filter expression matching only managed targets.
@@ -70,11 +93,15 @@ pub struct TrafficLimiter {
     running: Arc<AtomicBool>,
     dry_run: Arc<AtomicBool>,
     filter_reload: Arc<AtomicBool>,
-    active_handle: Arc<parking_lot::Mutex<Option<(WinDivertHandle, WinDivertCloseFn)>>>,
+    active_handle:
+        Arc<parking_lot::Mutex<Option<(WinDivertHandle, WinDivertCloseFn, WinDivertShutdownFn)>>>,
     flow_tracker: Arc<RwLock<FlowTracker>>,
     meter: Arc<crate::monitor::BandwidthMeter>,
     dns_engine: Arc<parking_lot::Mutex<crate::defense::DnsAnomalyEngine>>,
     dns_alerts: Arc<parking_lot::Mutex<Vec<crate::defense::DnsAnomalyAlert>>>,
+    /// Join handle of the WinDivert worker. `stop()` and a restarting `start_worker()` use it
+    /// to wait until the previous worker has closed its handle and left WinDivert.
+    worker_handle: Arc<parking_lot::Mutex<Option<thread::JoinHandle<()>>>>,
     owner_token: Arc<()>,
 }
 
@@ -100,6 +127,7 @@ impl TrafficLimiter {
                 crate::defense::DnsAnomalyEngine::new(4.0, 50),
             )),
             dns_alerts: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            worker_handle: Arc::new(parking_lot::Mutex::new(None)),
             owner_token: Arc::new(()),
         }
     }
@@ -134,19 +162,27 @@ impl TrafficLimiter {
             }
             std::thread::sleep(Duration::from_millis(15));
         }
-        if self.running.load(Ordering::SeqCst) {
+        if self.running.load(Ordering::SeqCst) && self.active_handle.lock().is_some() {
             Ok(())
         } else {
+            // `running` is set before WinDivertOpen is attempted, so a timeout
+            // with no handle must be reported as a failure, never as success.
             Err("WinDivert kernel filter initialization timed out".into())
         }
     }
 
     pub fn reload_filter(&self) {
         if self.running.load(Ordering::SeqCst) {
+            // Wake the worker so it can reopen with the current target set.
+            // The worker owns the handle: it closes the old handle only after its
+            // blocked WinDivertRecv has returned, then reopens with the new filter.
+            // We must not close beneath a blocked recv here, but we MUST signal
+            // WinDivertShutdown so WinDivertRecv unblocks immediately when a new
+            // target is added or removed.
             self.filter_reload.store(true, Ordering::SeqCst);
-            if let Some((h, close_fn)) = self.active_handle.lock().take() {
+            if let Some((h, _close_fn, shutdown_fn)) = self.active_handle.lock().as_ref() {
                 unsafe {
-                    close_fn(h.0);
+                    shutdown_fn(h.0, 3);
                 }
             }
         } else if self.dry_run.load(Ordering::Relaxed) {
@@ -162,6 +198,11 @@ impl TrafficLimiter {
 
     pub fn dns_alerts(&self) -> Vec<crate::defense::DnsAnomalyAlert> {
         self.dns_alerts.lock().clone()
+    }
+
+    pub fn drain_dns_alerts(&self) -> Vec<crate::defense::DnsAnomalyAlert> {
+        let mut guard = self.dns_alerts.lock();
+        std::mem::take(&mut *guard)
     }
 
     /// Accessor for the active bandwidth rate & volume meter.
@@ -207,14 +248,21 @@ impl TrafficLimiter {
             dl_bucket,
         };
 
+        let was_running = self.running.load(Ordering::SeqCst);
         self.rules.write().insert(ip, rule);
+        self.meter.register_host(ip);
         LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
 
         if let Err(e) = self.ensure_started() {
             self.rules.write().remove(&ip);
+            if !self.fault_profiles.read().contains_key(&ip) {
+                self.meter.unregister_host(&ip);
+            }
             return Err(e);
         }
-        self.reload_filter();
+        if was_running || self.dry_run.load(Ordering::Relaxed) {
+            self.reload_filter();
+        }
         Ok(())
     }
 
@@ -227,14 +275,21 @@ impl TrafficLimiter {
             dl_bucket: None,
         };
 
+        let was_running = self.running.load(Ordering::SeqCst);
         self.rules.write().insert(ip, rule);
+        self.meter.register_host(ip);
         LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
 
         if let Err(e) = self.ensure_started() {
             self.rules.write().remove(&ip);
+            if !self.fault_profiles.read().contains_key(&ip) {
+                self.meter.unregister_host(&ip);
+            }
             return Err(e);
         }
-        self.reload_filter();
+        if was_running || self.dry_run.load(Ordering::Relaxed) {
+            self.reload_filter();
+        }
         Ok(())
     }
 
@@ -244,6 +299,7 @@ impl TrafficLimiter {
         fp.remove(ip);
         self.has_faults.store(!fp.is_empty(), Ordering::Relaxed);
         drop(fp);
+        self.meter.unregister_host(ip);
         if self.rules.read().is_empty() && self.fault_profiles.read().is_empty() {
             self.stop();
         } else {
@@ -252,16 +308,23 @@ impl TrafficLimiter {
     }
 
     pub fn set_fault(&self, ip: Ipv4Addr, profile: FaultProfile) -> Result<(), String> {
+        let was_running = self.running.load(Ordering::SeqCst);
         self.fault_profiles.write().insert(ip, profile);
         self.has_faults.store(true, Ordering::Relaxed);
+        self.meter.register_host(ip);
         LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
         if let Err(e) = self.ensure_started() {
             self.fault_profiles.write().remove(&ip);
             self.has_faults
                 .store(!self.fault_profiles.read().is_empty(), Ordering::Relaxed);
+            if !self.rules.read().contains_key(&ip) {
+                self.meter.unregister_host(&ip);
+            }
             return Err(e);
         }
-        self.reload_filter();
+        if was_running || self.dry_run.load(Ordering::Relaxed) {
+            self.reload_filter();
+        }
         Ok(())
     }
 
@@ -283,10 +346,17 @@ impl TrafficLimiter {
 
     pub fn stop(&self) {
         self.running.store(false, Ordering::SeqCst);
-        if let Some((h, close_fn)) = self.active_handle.lock().take() {
+        if let Some((h, _close_fn, shutdown_fn)) = self.active_handle.lock().take() {
+            // Signal the worker to unblock; it owns the close.
             unsafe {
-                close_fn(h.0);
+                shutdown_fn(h.0, 3);
             }
+        }
+        // Wait for the worker to finish: it closes its handle, drains the pacing worker and
+        // frees WinDivert on the way out. Returning before that let a restart spawn a second
+        // worker that could unload the DLL while the old thread was still inside it.
+        if let Some(handle) = self.worker_handle.lock().take() {
+            join_worker(handle);
         }
         *LAST_OPENED_FILTER.lock() = Some("false".to_string());
     }
@@ -294,6 +364,15 @@ impl TrafficLimiter {
     fn start_worker(&self) {
         if self.running.swap(true, Ordering::SeqCst) {
             return; // Already running
+        }
+
+        // `running` was false, so any registered worker is on its way out; a concurrent stop()
+        // on another thread may not have joined it yet. Clear the pending reload so that worker
+        // cannot reopen a filter and keep running while we wait, then reap it before loading
+        // WinDivert in a new thread.
+        self.filter_reload.store(false, Ordering::SeqCst);
+        if let Some(previous) = self.worker_handle.lock().take() {
+            join_worker(previous);
         }
 
         let rules = Arc::clone(&self.rules);
@@ -307,7 +386,7 @@ impl TrafficLimiter {
         let dns_engine = Arc::clone(&self.dns_engine);
         let dns_alerts = Arc::clone(&self.dns_alerts);
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             run_windivert_loop(
                 rules,
                 fault_profiles,
@@ -321,6 +400,7 @@ impl TrafficLimiter {
                 dns_alerts,
             );
         });
+        *self.worker_handle.lock() = Some(handle);
     }
 }
 
@@ -401,6 +481,29 @@ struct DelayedPacket {
     data: Vec<u8>,
     addr: [u8; 128],
     send_at: Instant,
+    seq: u64,
+}
+
+impl PartialEq for DelayedPacket {
+    fn eq(&self, other: &Self) -> bool {
+        self.send_at == other.send_at && self.seq == other.seq
+    }
+}
+
+impl Eq for DelayedPacket {}
+
+impl PartialOrd for DelayedPacket {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedPacket {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.send_at
+            .cmp(&other.send_at)
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -410,7 +513,9 @@ fn run_windivert_loop(
     has_faults: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     filter_reload: Arc<AtomicBool>,
-    active_handle: Arc<parking_lot::Mutex<Option<(WinDivertHandle, WinDivertCloseFn)>>>,
+    active_handle: Arc<
+        parking_lot::Mutex<Option<(WinDivertHandle, WinDivertCloseFn, WinDivertShutdownFn)>>,
+    >,
     flow_tracker: Arc<RwLock<FlowTracker>>,
     meter: Arc<crate::monitor::BandwidthMeter>,
     dns_engine: Arc<parking_lot::Mutex<crate::defense::DnsAnomalyEngine>>,
@@ -513,33 +618,129 @@ fn run_windivert_loop(
         std::mem::transmute(addr)
     };
 
+    let shutdown_fn: WinDivertShutdownFn = unsafe {
+        let name = CString::new("WinDivertShutdown").unwrap();
+        let addr = windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            h_module,
+            name.as_ptr() as *const u8,
+        );
+        if addr.is_none() {
+            running.store(false, Ordering::SeqCst);
+            crate::platform::free_library(h_module);
+            return;
+        }
+        std::mem::transmute(addr)
+    };
+
     // Spawn non-blocking background worker for delayed packets so the main receive loop is never stalled.
-    // Bounded channel (4096 slots) prevents unbounded memory growth while supporting low-rate queues.
+    // Bounded channel (4096 slots, roughly 3-6 MB of queued frames at MTU) absorbs a burst of
+    // paced packets without unbounded memory growth. It is deliberately shallow: a deeper queue
+    // would add seconds of latency to already-paced traffic, and the token bucket caps any single
+    // wait at 5 s, so the queue only has to cover bursts, not sustained overload. Packets that
+    // arrive when the queue is full are dropped and counted in QUEUE_DROP_COUNT.
     let (delay_tx, delay_rx) = std::sync::mpsc::sync_channel::<DelayedPacket>(4096);
     let delay_running = Arc::clone(&running);
     let delay_active_handle = Arc::clone(&active_handle);
     let delay_worker = thread::spawn(move || {
-        while delay_running.load(Ordering::Relaxed) {
-            if let Ok(pkt) = delay_rx.recv_timeout(Duration::from_millis(20)) {
-                let mut now = Instant::now();
-                while pkt.send_at > now && delay_running.load(Ordering::Relaxed) {
-                    let sleep_dur = (pkt.send_at - now).min(Duration::from_millis(10));
-                    thread::sleep(sleep_dur);
-                    now = Instant::now();
+        use std::cmp::Reverse;
+        use std::collections::BinaryHeap;
+
+        // Request 1 ms Windows timer resolution for accurate packet pacing instead of 15.6 ms default.
+        let winmm_mod = crate::platform::load_safe_system_or_app_dll("winmm.dll");
+        let time_end_fn: Option<unsafe extern "system" fn(u32) -> u32> = if !winmm_mod.is_null() {
+            let begin_name = CString::new("timeBeginPeriod").unwrap();
+            let end_name = CString::new("timeEndPeriod").unwrap();
+            let begin_addr = unsafe {
+                windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    winmm_mod,
+                    begin_name.as_ptr() as *const u8,
+                )
+            };
+            let end_addr = unsafe {
+                windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+                    winmm_mod,
+                    end_name.as_ptr() as *const u8,
+                )
+            };
+            if let Some(begin_ptr) = begin_addr {
+                let begin_fn: unsafe extern "system" fn(u32) -> u32 =
+                    unsafe { std::mem::transmute(begin_ptr) };
+                unsafe {
+                    begin_fn(1);
                 }
-                if delay_running.load(Ordering::Relaxed) && now >= pkt.send_at {
-                    if let Some((h, _)) = delay_active_handle.lock().as_ref() {
-                        let _ = unsafe {
-                            send_fn(
-                                h.0,
-                                pkt.data.as_ptr(),
-                                pkt.data.len() as u32,
-                                std::ptr::null_mut(),
-                                pkt.addr.as_ptr(),
-                            )
-                        };
+            }
+            end_addr.map(|p| unsafe { std::mem::transmute(p) })
+        } else {
+            None
+        };
+
+        let mut heap: BinaryHeap<Reverse<DelayedPacket>> = BinaryHeap::new();
+
+        while delay_running.load(Ordering::Relaxed) {
+            // Drain any newly queued packets without blocking so earliest deadlines always win.
+            while let Ok(pkt) = delay_rx.try_recv() {
+                heap.push(Reverse(pkt));
+            }
+
+            if let Some(Reverse(ref earliest)) = heap.peek() {
+                let now = Instant::now();
+                if earliest.send_at <= now {
+                    let Reverse(pkt) = heap.pop().unwrap();
+                    let mut sent = false;
+                    // If a filter reload is briefly swapping active_handle, wait briefly instead of dropping.
+                    for _ in 0..25 {
+                        if !delay_running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Some((h, _, _)) = delay_active_handle.lock().as_ref() {
+                            let _ = unsafe {
+                                send_fn(
+                                    h.0,
+                                    pkt.data.as_ptr(),
+                                    pkt.data.len() as u32,
+                                    std::ptr::null_mut(),
+                                    pkt.addr.as_ptr(),
+                                )
+                            };
+                            sent = true;
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    let _ = sent;
+                    continue;
+                }
+
+                let wait = earliest.send_at - now;
+                if wait <= Duration::from_millis(1) {
+                    while Instant::now() < earliest.send_at && delay_running.load(Ordering::Relaxed)
+                    {
+                        std::hint::spin_loop();
+                    }
+                } else {
+                    match delay_rx.recv_timeout(wait.min(Duration::from_millis(10))) {
+                        Ok(pkt) => heap.push(Reverse(pkt)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     }
                 }
+            } else {
+                match delay_rx.recv_timeout(Duration::from_millis(20)) {
+                    Ok(pkt) => heap.push(Reverse(pkt)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
+        }
+
+        if let Some(end_fn) = time_end_fn {
+            unsafe {
+                end_fn(1);
+            }
+        }
+        if !winmm_mod.is_null() {
+            unsafe {
+                crate::platform::free_library(winmm_mod);
             }
         }
     });
@@ -547,8 +748,13 @@ fn run_windivert_loop(
     let mut packet_buf = vec![0u8; 65535];
     let mut addr_buf = [0u8; 128]; // WinDivertAddress structure
     let mut read_len: u32 = 0;
+    let mut delay_seq: u64 = 0;
 
     while running.load(Ordering::Relaxed) {
+        // Clear reload flag BEFORE reading target rules and opening the handle so a
+        // concurrent reload_filter() during WinDivertOpen is never lost.
+        filter_reload.store(false, Ordering::SeqCst);
+
         // Open WinDivert on forward layer: layer 1 = NETWORK_FORWARD
         // Build scoped target filter to prevent capturing unrelated Hyper-V, VPN, or ICS traffic
         let mut target_ips: Vec<Ipv4Addr> = rules.read().keys().copied().collect();
@@ -559,8 +765,18 @@ fn run_windivert_loop(
         }
         let filter_str = build_target_filter(&target_ips);
         *LAST_OPENED_FILTER.lock() = Some(filter_str.clone());
-        let filter =
-            CString::new(filter_str.as_str()).unwrap_or_else(|_| CString::new("true").unwrap());
+        let filter = match CString::new(filter_str.as_str()) {
+            Ok(f) => f,
+            Err(_) => {
+                // Never fall back to a match-all filter: a filter we cannot
+                // express must fail closed.
+                eprintln!(
+                    "[ERR] WinDivert filter contains an interior NUL byte; refusing to open a match-all filter."
+                );
+                running.store(false, Ordering::SeqCst);
+                break;
+            }
+        };
         let handle = unsafe { open_fn(filter.as_ptr(), 1, 0, 0) };
         if handle.is_null() || handle == -1isize as *mut std::ffi::c_void {
             let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
@@ -578,8 +794,7 @@ fn run_windivert_loop(
             break;
         }
 
-        *active_handle.lock() = Some((WinDivertHandle(handle), close_fn));
-        filter_reload.store(false, Ordering::SeqCst);
+        *active_handle.lock() = Some((WinDivertHandle(handle), close_fn, shutdown_fn));
 
         while running.load(Ordering::Relaxed) && !filter_reload.load(Ordering::Relaxed) {
             let res = unsafe {
@@ -722,6 +937,7 @@ fn run_windivert_loop(
             }
 
             if drop_packet {
+                POLICY_DROP_COUNT.fetch_add(1, Ordering::Relaxed);
                 continue; // Drop packet immediately
             }
 
@@ -733,11 +949,13 @@ fn run_windivert_loop(
 
                 if let Some(fault) = src_fault {
                     if fault.should_drop() {
+                        POLICY_DROP_COUNT.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                 }
                 if let Some(fault) = dst_fault {
                     if fault.should_drop() {
+                        POLICY_DROP_COUNT.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                 }
@@ -756,11 +974,13 @@ fn run_windivert_loop(
             if !total_delay.is_zero() {
                 // Offload delayed/paced packet to background queue without blocking the forward loop.
                 // If the pacing queue is full (4096 slots), track drop metric to surface buffer pressure.
+                delay_seq = delay_seq.wrapping_add(1);
                 if delay_tx
                     .try_send(DelayedPacket {
                         data: packet_buf[..read_len as usize].to_vec(),
                         addr: addr_buf,
                         send_at: Instant::now() + total_delay,
+                        seq: delay_seq,
                     })
                     .is_err()
                 {
@@ -781,10 +1001,31 @@ fn run_windivert_loop(
             };
         }
 
-        if let Some((h, close)) = active_handle.lock().take() {
-            unsafe {
-                close(h.0);
+        // The worker owns the handle and closes it only after recv has returned,
+        // so reload/stop can never free it underneath a blocked recv.
+        {
+            // Only clear the slot when it still holds *this* worker's handle: after a
+            // stop()/start_worker() cycle a newer worker may already have published its own
+            // handle, and clearing unconditionally would orphan that filter forever.
+            let mut slot = active_handle.lock();
+            let is_ours = slot
+                .as_ref()
+                .map(|(h, _, _)| h.0 == handle)
+                .unwrap_or(false);
+            if is_ours {
+                *slot = None;
             }
+        }
+        unsafe {
+            close_fn(handle);
+        }
+
+        // Reopen only for an explicit filter reload requested while we were running. Do not
+        // re-test the shared `running` flag here: a restarted worker could have set it back to
+        // true and this (stopping) thread would resurrect itself and open a second filter.
+        let reopen = running.load(Ordering::SeqCst) && filter_reload.load(Ordering::SeqCst);
+        if !reopen {
+            break;
         }
     }
 
