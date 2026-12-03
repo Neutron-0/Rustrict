@@ -2,6 +2,13 @@ use crate::spoofer::craft_arp_reply;
 use crate::types::MacAddress;
 use std::net::Ipv4Addr;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheHealth {
+    Healthy,
+    Poisoned,
+    Unknown,
+}
+
 pub struct ArpGuard {
     pub gateway_ip: Ipv4Addr,
     pub gateway_mac: MacAddress,
@@ -39,13 +46,22 @@ impl ArpGuard {
     }
 
     pub fn is_cache_healthy(&self, cache: &[(Ipv4Addr, MacAddress)]) -> bool {
+        self.cache_health(cache) != CacheHealth::Poisoned
+    }
+
+    /// Distinguishes a healthy pin from a missing entry, which must be re-pinned
+    /// rather than reported as healthy.
+    pub fn cache_health(&self, cache: &[(Ipv4Addr, MacAddress)]) -> CacheHealth {
         for (ip, mac) in cache {
             if *ip == self.gateway_ip {
-                return *mac == self.gateway_mac;
+                return if *mac == self.gateway_mac {
+                    CacheHealth::Healthy
+                } else {
+                    CacheHealth::Poisoned
+                };
             }
         }
-        // If not found in cache, considered not explicitly poisoned
-        true
+        CacheHealth::Unknown
     }
 
     pub fn craft_healing_garp_reply(&self) -> Vec<u8> {

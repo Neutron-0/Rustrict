@@ -545,37 +545,3 @@ pub fn decrypt_and_verify_ip_packet(
     }
     Ok((seq, plaintext))
 }
-
-/// Authenticated UDP Tunnel Relay peer server (`rustrict --tunnel-relay <PORT>`).
-pub struct TunnelRelayServer;
-
-impl TunnelRelayServer {
-    pub fn run_blocking(port: u16, psk: [u8; 32]) -> io::Result<()> {
-        let socket = std::net::UdpSocket::bind(("0.0.0.0", port))?;
-        let mut buf = [0u8; 65535];
-        let mut window = ReplayWindow::new();
-        let responder = ResilientTunnel::new(ResilientTunnelConfig {
-            endpoint: std::net::SocketAddr::from(([0, 0, 0, 0], port)),
-            psk,
-            keepalive_secs: 25,
-        });
-
-        loop {
-            let (n, peer) = socket.recv_from(&mut buf)?;
-            let pkt = &buf[..n];
-            if pkt.len() >= 48 && &pkt[..8] == HANDSHAKE_MAGIC {
-                if let Ok(nonce) = ResilientTunnel::verify_handshake(pkt, &psk) {
-                    let ack = responder.craft_handshake(nonce);
-                    let _ = socket.send_to(&ack, peer);
-                }
-            } else if pkt.len() >= 48 && &pkt[..8] == HEARTBEAT_MAGIC {
-                if let Ok(seq) = ResilientTunnel::verify_heartbeat(pkt, &psk) {
-                    let ack = responder.craft_heartbeat(seq);
-                    let _ = socket.send_to(&ack, peer);
-                }
-            } else if pkt.len() >= 48 && &pkt[..8] == DATA_MAGIC {
-                let _ = decrypt_and_verify_ip_packet(pkt, &psk, &mut window);
-            }
-        }
-    }
-}

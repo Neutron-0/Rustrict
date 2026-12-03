@@ -286,6 +286,17 @@ pub fn export_sarif(findings: &[AuditFinding]) -> Result<String, serde_json::Err
 }
 
 /// Helper function to save exported report to disk.
+///
+/// Reports contain the full host inventory and audit findings, so they are
+/// written atomically and with the same DACL hardening as the other artefacts.
 pub fn save_report(path: &str, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content)
+    let target = std::path::Path::new(path);
+    if let Some(parent) = target.parent() {
+        if !parent.as_os_str().is_empty() {
+            crate::platform::ensure_secure_dacl(parent).map_err(std::io::Error::other)?;
+        }
+    }
+    crate::resilience::atomic_write_file(target, content.as_bytes())?;
+    crate::platform::ensure_secure_dacl(target).map_err(std::io::Error::other)?;
+    Ok(())
 }

@@ -42,14 +42,31 @@ pub fn is_valid_local_origin(origin_str: &str) -> bool {
         return false;
     };
 
-    let host = without_scheme
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .split('/')
-        .next()
-        .unwrap_or("");
-    host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+    // Strip the path first, then parse the authority. A bracketed IPv6 literal
+    // must be split at ']' rather than the first ':', otherwise
+    // "http://[::1]:3001" yields "[" and IPv6 loopback is rejected.
+    let authority = without_scheme.split('/').next().unwrap_or("");
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        match rest.find(']') {
+            Some(end) => format!("[{}]", &rest[..end]),
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Extracts the credentials from an `Authorization: Bearer <token>` value.
+/// RFC 6750 defines the scheme as case-insensitive.
+pub fn extract_bearer_token(header_value: &str) -> Option<&str> {
+    let (scheme, rest) = header_value.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        Some(rest.trim())
+    } else {
+        None
+    }
 }
 
 pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
@@ -86,17 +103,25 @@ pub async fn get_status(
     }
 }
 
+/// Rejects cross-origin mutations. CORS only stops a page reading the response;
+/// it does not stop a simple cross-origin POST from reaching the handler.
+fn verify_mutation_origin(headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
+    if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
+        let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        if !is_valid_local_origin(origin) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(())
+}
+
 fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
     if let Some(ref expected) = state.auth_token {
         let auth = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok());
-        match auth {
-            Some(h)
-                if h.starts_with("Bearer ") && constant_time_eq_str(h[7..].trim(), expected) =>
-            {
-                Ok(())
-            }
+        match auth.and_then(extract_bearer_token) {
+            Some(t) if constant_time_eq_str(t, expected) => Ok(()),
             _ => Err(StatusCode::UNAUTHORIZED),
         }
     } else {
@@ -136,6 +161,7 @@ pub async fn post_agent_telemetry(
     Json(payload): Json<AgentTelemetryPayload>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
     if payload.device_id.len() > 64 || payload.hostname.len() > 128 || payload.os_version.len() > 64
     {
         return Err(StatusCode::BAD_REQUEST);
@@ -231,6 +257,7 @@ pub async fn post_router_snapshot(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
     if let Some(ref engine) = state.router_engine {
         let report = engine.run_diagnostics();
         Ok(Json(serde_json::json!({

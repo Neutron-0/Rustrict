@@ -8,7 +8,8 @@ pub fn atomic_write_file(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(windows)]
-        let _ = crate::platform::ensure_secure_dacl(parent);
+        crate::platform::ensure_secure_dacl(parent)
+            .map_err(|e| io::Error::other(format!("Failed to harden directory ACL: {}", e)))?;
     }
 
     let lock_path = path.with_extension("lock");
@@ -28,7 +29,8 @@ pub fn atomic_write_file(path: &Path, data: &[u8]) -> io::Result<()> {
         drop(f);
         fs::rename(&temp_path, path)?;
         #[cfg(windows)]
-        let _ = crate::platform::ensure_secure_dacl(path);
+        crate::platform::ensure_secure_dacl(path)
+            .map_err(|e| io::Error::other(format!("Failed to harden file ACL: {}", e)))?;
         Ok(())
     })();
 

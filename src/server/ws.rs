@@ -34,7 +34,7 @@ pub async fn ws_handler(
         let auth_header = headers
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer ").map(str::trim));
+            .and_then(crate::server::routes::extract_bearer_token);
         match auth_header {
             Some(t) if crate::server::routes::constant_time_eq_str(t, expected) => {}
             _ => return Err(StatusCode::UNAUTHORIZED),

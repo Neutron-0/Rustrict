@@ -24,10 +24,19 @@ async fn main() {
     let controller_url = std::env::var("RUSTRICT_CONTROLLER_URL")
         .unwrap_or_else(|_| "http://127.0.0.1:3001/api/agent/telemetry".into());
 
-    if !controller_url.starts_with("http://127.0.0.1")
-        && !controller_url.starts_with("http://localhost")
-        && !controller_url.starts_with("https://")
-    {
+    let is_loopback_http = if let Some(rest) = controller_url.strip_prefix("http://") {
+        let host = if let Some(after_open) = rest.strip_prefix('[') {
+            after_open.find(']').map(|i| &rest[..i + 2]).unwrap_or("")
+        } else {
+            rest.split(&['/', ':', '?'][..]).next().unwrap_or("")
+        };
+        host.eq_ignore_ascii_case("127.0.0.1")
+            || host.eq_ignore_ascii_case("localhost")
+            || host.eq_ignore_ascii_case("[::1]")
+    } else {
+        false
+    };
+    if !is_loopback_http && !controller_url.starts_with("https://") {
         eprintln!(
             "[rustrict-agent ERR] Insecure controller URL '{}': HTTPS is required outside loopback.",
             controller_url

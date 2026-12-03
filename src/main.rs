@@ -241,9 +241,29 @@ fn main() {
             .expect("Failed to initialize async runtime");
         let event_bus = rustrict::server::EventBus::new(100);
         let hosts_state = std::sync::Arc::new(parking_lot::RwLock::new(Vec::new()));
-        let standalone_registry = std::sync::Arc::new(
-            rustrict::gateway::admin::RouterRegistry::new(std::net::Ipv4Addr::new(192, 168, 1, 1)),
+        // Lockout prevention must protect the real management plane. Resolve the default
+        // route passively (zero active probes) instead of assuming a fixed LAN address.
+        let server_iface = match platform::get_default_interface_read_only() {
+            Ok(iface) => iface,
+            Err(e) => {
+                println!(
+                    "{} Could not resolve the default gateway for router lockout protection ({}). Falling back to the offline loopback management plane; no LAN management address can be protected until a default route exists.",
+                    "[WARN]".yellow().bold(),
+                    e
+                );
+                platform::get_offline_interface()
+            }
+        };
+        println!(
+            "{} Router lockout protection: gateway {} | controller {}",
+            "[INFO]".cyan().bold(),
+            server_iface.gateway,
+            server_iface.ip
         );
+        let standalone_registry = std::sync::Arc::new(
+            rustrict::gateway::admin::RouterRegistry::new(server_iface.gateway),
+        );
+        standalone_registry.set_controller_ip(server_iface.ip);
         let standalone_engine = std::sync::Arc::new(
             rustrict::gateway::admin::PolicyExecutionEngine::new(standalone_registry),
         );
@@ -464,8 +484,6 @@ fn main() {
             "{} Permissive scope mode explicitly enabled by CLI flag.",
             "[SCOPE]".bright_green().bold()
         );
-    } else {
-        app.set_strict_mode(false);
     }
 
     for (i, arg) in args.iter().enumerate() {

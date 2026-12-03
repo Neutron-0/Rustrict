@@ -15,7 +15,8 @@ use crate::core::admission::{AdmissionOperation, TargetAdmissionValidator};
 use crate::core::assessment::{AuditFinding, ServiceEntry};
 use crate::core::scope::{Ipv4Cidr, ScopeManager};
 use crate::gateway::admin::{
-    find_ssh_client, AvmAdminProvider, HttpAvmTransport, HttpUnifiTransport,
+    find_ssh_client, load_protected_credentials, router_credentials_path,
+    save_protected_credentials, AvmAdminProvider, HttpAvmTransport, HttpUnifiTransport,
     HttpsMikroTikTransport, MikroTikAdminProvider, MockRouterAdminProvider, OpenWrtAdminProvider,
     OperationPlanRequest, PolicyDuration, PolicyExecutionEngine, PolicyPersistence, PolicyScope,
     RouterAdminProvider, RouterCredentials, RouterRegistry, SshConfig, SshOpenWrtTransport,
@@ -83,6 +84,71 @@ fn read_masked_password() -> io::Result<String> {
     Ok(input.trim().trim_start_matches('\u{feff}').to_string())
 }
 
+fn load_or_prompt_router_credentials(
+    provider_id: &str,
+    endpoint: &str,
+    provider_label: &str,
+    username: &str,
+) -> Option<RouterCredentials> {
+    let cred_path = router_credentials_path(provider_id, endpoint);
+    let has_saved = cred_path.exists();
+    if has_saved {
+        print!(
+            "Enter administrative password for {} user '{}' (press Enter to use saved DPAPI credentials): ",
+            provider_label, username
+        );
+    } else {
+        print!(
+            "Enter administrative password for {} user '{}': ",
+            provider_label, username
+        );
+    }
+    let _ = io::stdout().flush();
+    let password = match read_masked_password() {
+        Ok(p) => p,
+        Err(_) => {
+            println!("{} Failed to read password input.", "[ERR]".red().bold());
+            return None;
+        }
+    };
+    if password.is_empty() {
+        if has_saved {
+            match load_protected_credentials(&cred_path) {
+                Ok(saved) => {
+                    println!(
+                        "{} Loaded DPAPI-protected credentials for '{}'.",
+                        "[INFO]".cyan().bold(),
+                        saved.username
+                    );
+                    return Some(saved);
+                }
+                Err(e) => {
+                    println!(
+                        "{} Failed to load saved DPAPI credentials: {}",
+                        "[ERR]".red().bold(),
+                        e
+                    );
+                    return None;
+                }
+            }
+        }
+        println!("{} Password cannot be empty.", "[ERR]".red().bold());
+        return None;
+    }
+    Some(RouterCredentials::new(username, password))
+}
+
+fn persist_router_credentials(provider_id: &str, endpoint: &str, creds: &RouterCredentials) {
+    let cred_path = router_credentials_path(provider_id, endpoint);
+    if let Err(e) = save_protected_credentials(&cred_path, creds) {
+        println!(
+            "{} Connected, but failed to persist DPAPI-protected credentials: {}",
+            "[WARN]".yellow().bold(),
+            e
+        );
+    }
+}
+
 impl RustrictCli {
     pub fn new(iface: NetworkInterface) -> Self {
         let scanner = SubnetScanner::new(iface.ip, iface.netmask, iface.gateway);
@@ -102,8 +168,8 @@ impl RustrictCli {
         } else {
             ScopeManager::default()
         };
-        // Default to permissive LAN operations
-        scope.set_strict(false);
+        // Preserve the persisted strict/permissive choice. Defaults remain
+        // permissive only when no saved scope exists.
 
         // Always ensure the current active interface's subnet is present in the operational scope
         let prefix = u32::from(iface.netmask).count_ones() as u8;
@@ -117,6 +183,10 @@ impl RustrictCli {
                 scope.add_cidr_direct(local_cidr);
             }
         }
+        spoofer.set_exclusions(
+            scope.excluded_ips.iter().copied().collect(),
+            scope.excluded_macs.iter().copied().collect(),
+        );
 
         let mut hosts = Vec::new();
 
@@ -329,8 +399,8 @@ impl RustrictCli {
         } else {
             ScopeManager::default()
         };
-        // Default to permissive LAN operations
-        scope.set_strict(false);
+        // Preserve the persisted strict/permissive choice. Defaults remain
+        // permissive only when no saved scope exists.
 
         let prefix = u32::from(iface.netmask).count_ones() as u8;
         let prefix = if prefix > 0 && prefix <= 32 {
@@ -343,6 +413,10 @@ impl RustrictCli {
                 scope.add_cidr_direct(local_cidr);
             }
         }
+        spoofer.set_exclusions(
+            scope.excluded_ips.iter().copied().collect(),
+            scope.excluded_macs.iter().copied().collect(),
+        );
 
         let mut hosts = Vec::new();
         if !persistent_state.blocked_hosts.is_empty() {
@@ -409,8 +483,8 @@ impl RustrictCli {
         } else {
             ScopeManager::default()
         };
-        // Default to permissive LAN operations
-        scope.set_strict(false);
+        // Preserve the persisted strict/permissive choice. Defaults remain
+        // permissive only when no saved scope exists.
 
         // Always ensure the current active interface's subnet is present in the operational scope
         let prefix = u32::from(iface.netmask).count_ones() as u8;
@@ -424,6 +498,10 @@ impl RustrictCli {
                 scope.add_cidr_direct(local_cidr);
             }
         }
+        spoofer.set_exclusions(
+            scope.excluded_ips.iter().copied().collect(),
+            scope.excluded_macs.iter().copied().collect(),
+        );
 
         let mut hosts = Vec::new();
         if !persistent_state.blocked_hosts.is_empty() {
@@ -664,14 +742,6 @@ impl RustrictCli {
         self.hosts.push(host);
     }
 
-    pub fn with_admin_provider(mut self, provider: Arc<dyn RouterAdminProvider>) -> Self {
-        let _ = self
-            .router_registry
-            .connect("mock", provider.clone(), "internal://in-memory");
-        self.admin_provider = self.policy_engine.clone() as Arc<dyn RouterAdminProvider>;
-        self
-    }
-
     pub fn admin_provider(&self) -> &Arc<dyn RouterAdminProvider> {
         &self.admin_provider
     }
@@ -813,7 +883,7 @@ impl RustrictCli {
                 {
                     self.scope.set_strict(false);
                     self.persistent_state.scope = Some(self.scope.clone());
-                    let _ = self.persistent_state.save();
+                    self.persist_state();
                     println!(
                         "{} Strict mode DISABLED (Permissive LAN enforcement active).",
                         "OK".green().bold()
@@ -825,7 +895,7 @@ impl RustrictCli {
                 {
                     self.scope.set_strict(true);
                     self.persistent_state.scope = Some(self.scope.clone());
-                    let _ = self.persistent_state.save();
+                    self.persist_state();
                     println!(
                         "{} Strict mode ENABLED (Only authorized CIDRs allowed).",
                         "OK".green().bold()
@@ -845,7 +915,7 @@ impl RustrictCli {
             "permissive" | "unrestrict" => {
                 self.scope.set_strict(false);
                 self.persistent_state.scope = Some(self.scope.clone());
-                let _ = self.persistent_state.save();
+                self.persist_state();
                 println!(
                     "{} Permissive mode ENABLED (All private LANs permitted).",
                     "OK".green().bold()
@@ -1466,6 +1536,9 @@ impl RustrictCli {
                                 break;
                             }
                         }
+                    } else {
+                        // In Blackhole mode, clear any prior WinDivert limit/fault rule for this host.
+                        self.limiter.unlimit(&host.ip);
                     }
                     if !divert_failed {
                         activated.push(host.clone());
@@ -1864,7 +1937,7 @@ impl RustrictCli {
                     Ok(cidr) => {
                         self.scope.add_cidr_direct(cidr.clone());
                         self.persistent_state.scope = Some(self.scope.clone());
-                        let _ = self.persistent_state.save();
+                        self.persist_state();
                         println!("{} Added CIDR {} to operational scope", "OK".green().bold(), cidr);
                     }
                     Err(e) => println!("{} Failed to parse CIDR '{}': {}", "[ERR]".red().bold(), raw_cidr, e),
@@ -1883,20 +1956,22 @@ impl RustrictCli {
                 self.scope.allowed_cidrs.clear();
                 self.scope.excluded_ips.clear();
                 self.scope.excluded_macs.clear();
+                self.spoofer
+                    .set_exclusions(std::collections::HashSet::new(), std::collections::HashSet::new());
                 self.persistent_state.scope = Some(self.scope.clone());
-                let _ = self.persistent_state.save();
+                self.persist_state();
                 println!("{} Cleared all operational scope CIDRs and exclusions", "OK".green().bold());
             }
             "on" | "enable" => {
                 self.scope.set_strict(true);
                 self.persistent_state.scope = Some(self.scope.clone());
-                let _ = self.persistent_state.save();
+                self.persist_state();
                 println!("{} Scope strict mode ENABLED (out-of-scope targets blocked)", "OK".green().bold());
             }
             "off" | "permissive" | "disable" => {
                 self.scope.set_strict(false);
                 self.persistent_state.scope = Some(self.scope.clone());
-                let _ = self.persistent_state.save();
+                self.persist_state();
                 println!("{} Scope strict mode DISABLED (Permissive LAN enforcement active)", "OK".green().bold());
             }
             "remove" | "rm" => {
@@ -1908,7 +1983,7 @@ impl RustrictCli {
                     Ok(cidr) => {
                         self.scope.remove_cidr_direct(&cidr);
                         self.persistent_state.scope = Some(self.scope.clone());
-                        let _ = self.persistent_state.save();
+                        self.persist_state();
                         println!("{} Removed CIDR {} from scope", "OK".green().bold(), cidr);
                     }
                     Err(e) => println!("{} Failed to parse CIDR: {}", "[ERR]".red().bold(), e),
@@ -1922,8 +1997,12 @@ impl RustrictCli {
                 match args[1].parse::<Ipv4Addr>() {
                     Ok(ip) => {
                         self.scope.exclude_ip(ip);
+                        self.spoofer.set_exclusions(
+                            self.scope.excluded_ips.iter().copied().collect(),
+                            self.scope.excluded_macs.iter().copied().collect(),
+                        );
                         self.persistent_state.scope = Some(self.scope.clone());
-                        let _ = self.persistent_state.save();
+                        self.persist_state();
                         println!("{} Excluded IP {} from scope actions", "OK".green().bold(), ip);
                     }
                     Err(e) => println!("{} Failed to parse IP: {}", "[ERR]".red().bold(), e),
@@ -1937,8 +2016,12 @@ impl RustrictCli {
                 match args[1].parse::<MacAddress>() {
                     Ok(mac) => {
                         self.scope.exclude_mac(mac);
+                        self.spoofer.set_exclusions(
+                            self.scope.excluded_ips.iter().copied().collect(),
+                            self.scope.excluded_macs.iter().copied().collect(),
+                        );
                         self.persistent_state.scope = Some(self.scope.clone());
-                        let _ = self.persistent_state.save();
+                        self.persist_state();
                         println!("{} Excluded MAC {} from scope actions", "OK".green().bold(), mac);
                     }
                     Err(e) => println!("{} Failed to parse MAC: {}", "[ERR]".red().bold(), e),
@@ -1953,13 +2036,13 @@ impl RustrictCli {
                     "on" | "true" | "1" => {
                         self.scope.set_strict(true);
                         self.persistent_state.scope = Some(self.scope.clone());
-                        let _ = self.persistent_state.save();
+                        self.persist_state();
                         println!("{} Scope strict mode ENABLED (out-of-scope targets blocked)", "OK".green().bold());
                     }
                     "off" | "false" | "0" => {
                         self.scope.set_strict(false);
                         self.persistent_state.scope = Some(self.scope.clone());
-                        let _ = self.persistent_state.save();
+                        self.persist_state();
                         println!("{} Scope strict mode DISABLED", "OK".green().bold());
                     }
                     _ => println!("Invalid argument. Use 'scope strict on' or 'scope strict off'"),
@@ -1999,7 +2082,7 @@ impl RustrictCli {
         }
 
         self.persistent_state.scope = Some(self.scope.clone());
-        let _ = self.persistent_state.save();
+        self.persist_state();
 
         println!(
             "{} Added all standard private network boundaries to scope:",
@@ -2022,7 +2105,7 @@ impl RustrictCli {
                     self.scope.add_cidr_direct(local_cidr.clone());
                 }
                 self.persistent_state.scope = Some(self.scope.clone());
-                let _ = self.persistent_state.save();
+                self.persist_state();
                 println!(
                     "{} Added local interface subnet {} to operational scope",
                     "OK".green().bold(),
@@ -2049,7 +2132,7 @@ impl RustrictCli {
             self.scope.add_cidr_direct(local_cidr);
         }
         self.persistent_state.scope = Some(self.scope.clone());
-        let _ = self.persistent_state.save();
+        self.persist_state();
         println!(
             "{} Scope reset to active adapter defaults (strict mode enabled)",
             "OK".green().bold()
@@ -2157,6 +2240,18 @@ impl RustrictCli {
         );
     }
 
+    /// Persists scope and block state, surfacing failures instead of reporting a change that
+    /// will not survive a restart.
+    fn persist_state(&self) {
+        if let Err(e) = self.persistent_state.save() {
+            println!(
+                "{} Change is active for this session but was NOT saved ({}); it survives a restart only if a later state write succeeds.",
+                "[WARN]".yellow().bold(),
+                e
+            );
+        }
+    }
+
     pub fn handle_state(&mut self, args: &[&str]) {
         if args.is_empty() || args[0].eq_ignore_ascii_case("status") {
             println!("Persistent State Status:");
@@ -2170,6 +2265,13 @@ impl RustrictCli {
             if let Some(ref sc) = self.persistent_state.scope {
                 println!("  Persisted Scope Boundaries: {}", sc.allowed_cidrs.len());
                 println!("  Persisted Strict Mode:     {}", sc.strict_mode);
+            }
+            let quarantined = crate::state::PersistentState::quarantined_state_files();
+            if !quarantined.is_empty() {
+                println!("  Quarantined State Files:   {}", quarantined.len());
+                for file in quarantined {
+                    println!("    - {}", file.display());
+                }
             }
             return;
         }
@@ -2769,6 +2871,23 @@ impl RustrictCli {
                 );
             }
             "mitm" | "divert" | "drop" | "kernel" => {
+                let has_blocked = self
+                    .hosts
+                    .iter()
+                    .any(|h| matches!(h.status, HostStatus::Blocked(_)));
+                if has_blocked {
+                    if let Err(e) =
+                        crate::platform::ensure_scoped_forwarding_enabled(&self.iface.name)
+                    {
+                        println!(
+                            "{} Failed to enable scoped IP forwarding on {}: {}. Remaining in current mode.",
+                            "[ERR]".red().bold(),
+                            self.iface.name,
+                            e
+                        );
+                        return;
+                    }
+                }
                 self.spoofer.set_mode(crate::spoofer::SpooferMode::Mitm);
                 // Activate WinDivert kernel drop for any currently blocked hosts
                 for h in &self.hosts {
@@ -2970,8 +3089,8 @@ impl RustrictCli {
             "Timestamp/Target", "Severity", "Detector"
         );
         println!("  {}", "-".repeat(88));
-        let dns_alerts = self.limiter.dns_alerts();
-        let arp_alerts = self.sniffer.arp_alerts();
+        let dns_alerts = self.limiter.drain_dns_alerts();
+        let arp_alerts = self.sniffer.drain_arp_alerts();
         if self.findings.is_empty() && dns_alerts.is_empty() && arp_alerts.is_empty() && !is_test {
             println!("  (No active posture findings or sensor alerts recorded. Run 'audit' or 'scan --ports' to evaluate targets.)");
         }
@@ -3183,7 +3302,7 @@ impl RustrictCli {
             println!("  router connect mikrotik [endpoint] [options]    Connect to MikroTik RouterOS via HTTPS REST API");
             println!("  router connect avm [endpoint] [options]         Connect to AVM FRITZ!Box via TR-064 SOAP API");
             println!("  router connect unifi [endpoint] [options]       Connect to Ubiquiti UniFi Controller via HTTPS REST API");
-            println!("  router connect mock                             Connect to in-memory Mock Router Provider");
+            println!("  router connect mock                             Connect to in-memory Mock Router Provider (test/lab only; requires RUSTRICT_ALLOW_MOCK_PROVIDER=1 in production)");
             println!("    UniFi Options:");
             println!("      --site <site-id>       UniFi site identifier (default: default)");
             println!("      --user <username>      UniFi username or \"api-key\" (default: admin)");
@@ -4484,11 +4603,18 @@ impl RustrictCli {
                                     "Root (UID 0 verified)".bright_green().bold()
                                 );
                                 let provider_arc = Arc::new(provider);
-                                let _ = self.router_registry.connect(
+                                if let Err(e) = self.router_registry.connect(
                                     "openwrt-ssh",
                                     provider_arc.clone(),
                                     format!("ssh://{}:{}", host, port),
-                                );
+                                ) {
+                                    println!(
+                                        "{} Failed to register SSH provider: {}",
+                                        "[ERR]".red().bold(),
+                                        e
+                                    );
+                                    return;
+                                }
                                 self.admin_provider =
                                     self.policy_engine.clone() as Arc<dyn RouterAdminProvider>;
                             }
@@ -4564,22 +4690,15 @@ impl RustrictCli {
                         raw_endpoint.clone()
                     };
 
-                    print!(
-                        "Enter administrative password for MikroTik RouterOS user '{}': ",
-                        username
-                    );
-                    let _ = io::stdout().flush();
-                    let password = match read_masked_password() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            println!("{} Failed to read password input.", "[ERR]".red().bold());
-                            return;
-                        }
+                    let creds = match load_or_prompt_router_credentials(
+                        "mikrotik-rest",
+                        &raw_endpoint,
+                        "MikroTik RouterOS",
+                        &username,
+                    ) {
+                        Some(c) => c,
+                        None => return,
                     };
-                    if password.is_empty() {
-                        println!("{} Password cannot be empty.", "[ERR]".red().bold());
-                        return;
-                    }
 
                     let mut transport = HttpsMikroTikTransport::new();
                     if let Some(ca) = ca_cert_path {
@@ -4588,7 +4707,7 @@ impl RustrictCli {
 
                     let provider = MikroTikAdminProvider::new(self.iface.gateway, &endpoint)
                         .with_transport(Box::new(transport));
-                    provider.set_credentials(RouterCredentials::new(username, password));
+                    provider.set_credentials(creds.clone());
 
                     println!(
                         "{} Authenticating with MikroTik RouterOS gateway at {}...",
@@ -4598,6 +4717,7 @@ impl RustrictCli {
                     match provider.login() {
                         Ok(_) => match provider.detect_identity() {
                             Ok(id) => {
+                                persist_router_credentials("mikrotik-rest", &raw_endpoint, &creds);
                                 println!(
                                     "{} Successfully connected to {}!",
                                     "[SUCCESS]".green().bold(),
@@ -4619,11 +4739,18 @@ impl RustrictCli {
                                         .bright_green()
                                 );
                                 let provider_arc = Arc::new(provider);
-                                let _ = self.router_registry.connect(
+                                if let Err(e) = self.router_registry.connect(
                                     "mikrotik-rest",
                                     provider_arc.clone(),
                                     &raw_endpoint,
-                                );
+                                ) {
+                                    println!(
+                                        "{} Failed to register MikroTik provider: {}",
+                                        "[ERR]".red().bold(),
+                                        e
+                                    );
+                                    return;
+                                }
                                 self.admin_provider =
                                     self.policy_engine.clone() as Arc<dyn RouterAdminProvider>;
                             }
@@ -4694,22 +4821,15 @@ impl RustrictCli {
                         format!("https://{}:49443/tr64desc.xml", self.iface.gateway)
                     });
 
-                    print!(
-                        "Enter administrative password for AVM FRITZ!Box user '{}': ",
-                        username
-                    );
-                    let _ = io::stdout().flush();
-                    let password = match read_masked_password() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            println!("{} Failed to read password input.", "[ERR]".red().bold());
-                            return;
-                        }
+                    let creds = match load_or_prompt_router_credentials(
+                        "avm-tr064",
+                        &raw_endpoint,
+                        "AVM FRITZ!Box",
+                        &username,
+                    ) {
+                        Some(c) => c,
+                        None => return,
                     };
-                    if password.is_empty() {
-                        println!("{} Password cannot be empty.", "[ERR]".red().bold());
-                        return;
-                    }
 
                     let mut transport = HttpAvmTransport::new();
                     if let Some(ca) = ca_cert_path {
@@ -4718,7 +4838,7 @@ impl RustrictCli {
 
                     let provider = AvmAdminProvider::new(self.iface.gateway, &raw_endpoint)
                         .with_transport(Box::new(transport));
-                    provider.set_credentials(RouterCredentials::new(username, password));
+                    provider.set_credentials(creds.clone());
 
                     println!(
                         "{} Authenticating with AVM FRITZ!Box gateway at {}...",
@@ -4728,6 +4848,7 @@ impl RustrictCli {
                     match provider.login() {
                         Ok(_) => match provider.detect_identity() {
                             Ok(id) => {
+                                persist_router_credentials("avm-tr064", &raw_endpoint, &creds);
                                 println!(
                                     "{} Successfully connected to {}!",
                                     "[SUCCESS]".green().bold(),
@@ -4753,11 +4874,18 @@ impl RustrictCli {
                                     "IPv4 only (IPv6 unblocked); Autonomous timed recovery unsupported".yellow()
                                 );
                                 let provider_arc = Arc::new(provider);
-                                let _ = self.router_registry.connect(
+                                if let Err(e) = self.router_registry.connect(
                                     "avm-tr064",
                                     provider_arc.clone(),
                                     &raw_endpoint,
-                                );
+                                ) {
+                                    println!(
+                                        "{} Failed to register AVM provider: {}",
+                                        "[ERR]".red().bold(),
+                                        e
+                                    );
+                                    return;
+                                }
                                 self.admin_provider =
                                     self.policy_engine.clone() as Arc<dyn RouterAdminProvider>;
                             }
@@ -4837,25 +4965,15 @@ impl RustrictCli {
                     let raw_endpoint =
                         endpoint.unwrap_or_else(|| format!("https://{}:443", self.iface.gateway));
 
-                    print!(
-                        "Enter administrative password or API key for UniFi user '{}': ",
-                        username
-                    );
-                    let _ = io::stdout().flush();
-                    let password = match read_masked_password() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            println!("{} Failed to read password input.", "[ERR]".red().bold());
-                            return;
-                        }
+                    let creds = match load_or_prompt_router_credentials(
+                        "unifi-rest",
+                        &raw_endpoint,
+                        "UniFi",
+                        &username,
+                    ) {
+                        Some(c) => c,
+                        None => return,
                     };
-                    if password.is_empty() {
-                        println!(
-                            "{} Password or API key cannot be empty.",
-                            "[ERR]".red().bold()
-                        );
-                        return;
-                    }
 
                     let mut transport = HttpUnifiTransport::new();
                     if let Some(ca) = ca_cert_path {
@@ -4865,7 +4983,7 @@ impl RustrictCli {
                     let provider = UnifiAdminProvider::new(self.iface.gateway, &raw_endpoint)
                         .with_site(site.clone())
                         .with_transport(Box::new(transport));
-                    provider.set_credentials(RouterCredentials::new(username, password));
+                    provider.set_credentials(creds.clone());
 
                     println!(
                         "{} Authenticating with Ubiquiti UniFi Controller at {} (Site: {})...",
@@ -4876,6 +4994,7 @@ impl RustrictCli {
                     match provider.login() {
                         Ok(_) => match provider.detect_identity() {
                             Ok(id) => {
+                                persist_router_credentials("unifi-rest", &raw_endpoint, &creds);
                                 println!(
                                     "{} Successfully connected to {}!",
                                     "[SUCCESS]".green().bold(),
@@ -4898,11 +5017,18 @@ impl RustrictCli {
                                         .bright_green()
                                 );
                                 let provider_arc = Arc::new(provider);
-                                let _ = self.router_registry.connect(
+                                if let Err(e) = self.router_registry.connect(
                                     "unifi-rest",
                                     provider_arc.clone(),
                                     &raw_endpoint,
-                                );
+                                ) {
+                                    println!(
+                                        "{} Failed to register UniFi provider: {}",
+                                        "[ERR]".red().bold(),
+                                        e
+                                    );
+                                    return;
+                                }
                                 self.admin_provider =
                                     self.policy_engine.clone() as Arc<dyn RouterAdminProvider>;
                             }
@@ -4930,15 +5056,17 @@ impl RustrictCli {
                     let endpoint = if args.len() > 1
                         && !args[1].starts_with('-')
                         && !args[1].eq_ignore_ascii_case("http")
+                        && !args[1].eq_ignore_ascii_case("https")
                     {
                         args[1].to_string()
                     } else if args.len() > 2
-                        && args[1].eq_ignore_ascii_case("http")
+                        && (args[1].eq_ignore_ascii_case("http")
+                            || args[1].eq_ignore_ascii_case("https"))
                         && !args[2].starts_with('-')
                     {
                         args[2].to_string()
                     } else {
-                        format!("http://{}:80/ubus", self.iface.gateway)
+                        format!("https://{}:443/ubus", self.iface.gateway)
                     };
 
                     let username = if let Some(pos) = args
@@ -4952,25 +5080,18 @@ impl RustrictCli {
                         "root".to_string()
                     };
 
-                    print!(
-                        "Enter administrative password for OpenWrt user '{}': ",
-                        username
-                    );
-                    let _ = io::stdout().flush();
-                    let password = match read_masked_password() {
-                        Ok(p) => p,
-                        Err(_) => {
-                            println!("{} Failed to read password input.", "[ERR]".red().bold());
-                            return;
-                        }
+                    let creds = match load_or_prompt_router_credentials(
+                        "openwrt-http",
+                        &endpoint,
+                        "OpenWrt",
+                        &username,
+                    ) {
+                        Some(c) => c,
+                        None => return,
                     };
-                    if password.is_empty() {
-                        println!("{} Password cannot be empty.", "[ERR]".red().bold());
-                        return;
-                    }
 
                     let provider = OpenWrtAdminProvider::new(self.iface.gateway, &endpoint);
-                    provider.set_credentials(RouterCredentials::new(username, password));
+                    provider.set_credentials(creds.clone());
 
                     println!(
                         "{} Authenticating with OpenWrt gateway at {}...",
@@ -4980,17 +5101,25 @@ impl RustrictCli {
                     match provider.login() {
                         Ok(_) => match provider.detect_identity() {
                             Ok(id) => {
+                                persist_router_credentials("openwrt-http", &endpoint, &creds);
                                 println!(
                                     "{} Successfully connected to {}!",
                                     "[SUCCESS]".green().bold(),
                                     id.display_summary()
                                 );
                                 let provider_arc = Arc::new(provider);
-                                let _ = self.router_registry.connect(
+                                if let Err(e) = self.router_registry.connect(
                                     "openwrt-http",
                                     provider_arc.clone(),
                                     &endpoint,
-                                );
+                                ) {
+                                    println!(
+                                        "{} Failed to register OpenWrt provider: {}",
+                                        "[ERR]".red().bold(),
+                                        e
+                                    );
+                                    return;
+                                }
                                 self.admin_provider =
                                     self.policy_engine.clone() as Arc<dyn RouterAdminProvider>;
                             }

@@ -47,15 +47,38 @@ fn get_or_create_hmac_key() -> Result<Vec<u8>, String> {
     let state_path = PersistentState::state_file_path();
     let key_path = state_path.with_file_name("rustrict_state.key");
     if key_path.exists() {
-        if let Ok(encrypted) = fs::read(&key_path) {
-            if let Ok(decrypted) = dpapi_decrypt(&encrypted) {
+        let existing = fs::read(&key_path)
+            .map_err(|e| format!("cannot read key file: {}", e))
+            .and_then(|encrypted| {
+                dpapi_decrypt(&encrypted).map_err(|e| format!("DPAPI decryption failed: {}", e))
+            })
+            .and_then(|decrypted| {
                 if decrypted.len() == 32 {
-                    return Ok(decrypted.to_vec());
+                    Ok(decrypted.to_vec())
+                } else {
+                    Err(format!(
+                        "decrypted key is {} bytes, expected 32",
+                        decrypted.len()
+                    ))
                 }
+            });
+
+        match existing {
+            Ok(key) => return Ok(key),
+            Err(reason) => {
+                // An unusable key file is only fatal when signed state depends on it. With no
+                // state file there is nothing to verify, so a fresh key may replace it.
+                if state_path.exists() {
+                    return Err(format!(
+                        "Existing HMAC key file is present but unusable ({}). Stateful block restoration is unavailable in this session; persisted rules on disk are preserved untouched.",
+                        reason
+                    ));
+                }
+                eprintln!(
+                    "[WARN] Discarding unusable HMAC key file ({}); no state file depends on it.",
+                    reason
+                );
             }
-        }
-        if state_path.exists() {
-            return Err("Existing state HMAC key exists but could not be decrypted via DPAPI. Refusing to overwrite to prevent state invalidation.".to_string());
         }
     }
 
@@ -68,33 +91,54 @@ fn get_or_create_hmac_key() -> Result<Vec<u8>, String> {
     if let Some(parent) = key_path.parent() {
         let _ = fs::create_dir_all(parent);
         #[cfg(windows)]
-        let _ = crate::platform::ensure_secure_dacl(parent);
+        crate::platform::ensure_secure_dacl(parent).map_err(|e| {
+            format!(
+                "Refusing to write HMAC key: cannot harden directory permissions: {}",
+                e
+            )
+        })?;
     }
     crate::resilience::atomic_write_file(&key_path, &encrypted)
         .map_err(|e| format!("Failed to write HMAC key file: {}", e))?;
     #[cfg(windows)]
-    let _ = crate::platform::ensure_secure_dacl(&key_path);
+    crate::platform::ensure_secure_dacl(&key_path)
+        .map_err(|e| format!("Refusing to keep HMAC key with insecure ACLs: {}", e))?;
 
     Ok(key)
 }
 
-fn backup_bad_file(path: &Path) {
+/// Moves an unverifiable state file aside so it is preserved for inspection instead of being
+/// deleted. Returns the quarantine path when the file was successfully moved.
+fn backup_bad_file(path: &Path) -> Option<PathBuf> {
     let timestamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let bad_name = format!("rustrict_state.bad.{}.json", timestamp);
     let bad_path = path.with_file_name(&bad_name);
-    if fs::rename(path, &bad_path).is_err() {
-        // Fallback to copy then remove only if copy was successful
-        if fs::copy(path, &bad_path).is_ok() {
-            let _ = fs::remove_file(path);
-        }
+    let quarantined = if fs::rename(path, &bad_path).is_ok() {
+        true
+    } else if fs::copy(path, &bad_path).is_ok() {
+        // Remove the original only after a successful copy.
+        let _ = fs::remove_file(path);
+        true
+    } else {
+        false
+    };
+
+    if quarantined {
+        eprintln!(
+            "[SECURITY] Quarantined rejected state file to '{}' (kept for inspection; delete it once reviewed).",
+            bad_path.display()
+        );
+        Some(bad_path)
+    } else {
+        eprintln!(
+            "[SECURITY] Could not quarantine rejected state file '{}'; it was left in place and is ignored for this session.",
+            path.display()
+        );
+        None
     }
-    eprintln!(
-        "[SECURITY] Quarantined corrupted state file to '{}'",
-        bad_path.display()
-    );
 }
 
 fn deserialize_direction_migrating<'de, D>(deserializer: D) -> Result<Direction, D::Error>
@@ -161,6 +205,32 @@ impl PersistentState {
         crate::platform::get_state_file_path()
     }
 
+    /// Lists quarantined state files (newest first) so rejected state can be inspected
+    /// without guessing where it went.
+    pub fn quarantined_state_files() -> Vec<PathBuf> {
+        let Some(parent) = Self::state_file_path().parent().map(Path::to_path_buf) else {
+            return Vec::new();
+        };
+        let Ok(entries) = fs::read_dir(parent) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("rustrict_state.bad.") && name.ends_with(".json")
+                    })
+            })
+            .collect();
+        // Timestamped names have a fixed width, so a plain sort is chronological.
+        files.sort();
+        files.reverse();
+        files
+    }
+
     pub fn load() -> Self {
         let path = Self::state_file_path();
         if !path.exists() {
@@ -182,8 +252,9 @@ impl PersistentState {
                     Ok(k) => k,
                     Err(e) => {
                         eprintln!(
-                            "[SECURITY] Unable to retrieve HMAC key via DPAPI: {}. State file preserved untouched.",
-                            e
+                            "[SECURITY] Unable to retrieve HMAC key via DPAPI: {}. State file preserved untouched; {} remembered block(s) cannot be restored in this session.",
+                            e,
+                            envelope.state.blocked_hosts.len()
                         );
                         return PersistentState::default();
                     }
@@ -191,13 +262,13 @@ impl PersistentState {
                 let state_json = match serde_json::to_string(&envelope.state) {
                     Ok(s) => s,
                     Err(_) => {
-                        backup_bad_file(&path);
+                        let _ = backup_bad_file(&path);
                         return PersistentState::default();
                     }
                 };
                 if !verify_hmac(&key, state_json.as_bytes(), &envelope.hmac) {
                     eprintln!("[SECURITY] State file HMAC verification failed! File may be tampered or corrupted.");
-                    backup_bad_file(&path);
+                    let _ = backup_bad_file(&path);
                     return PersistentState::default();
                 }
                 return envelope.state;
@@ -206,7 +277,7 @@ impl PersistentState {
 
         // Unauthenticated or unsigned files are rejected and quarantined (Defect 5 remediation)
         eprintln!("[SECURITY] State file lacks valid cryptographic signature or is corrupt. Quarantining file.");
-        backup_bad_file(&path);
+        let _ = backup_bad_file(&path);
         PersistentState::default()
     }
 
@@ -215,7 +286,12 @@ impl PersistentState {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
             #[cfg(windows)]
-            let _ = crate::platform::ensure_secure_dacl(parent);
+            crate::platform::ensure_secure_dacl(parent).map_err(|e| {
+                format!(
+                    "Refusing to write state: cannot harden directory permissions: {}",
+                    e
+                )
+            })?;
         }
 
         let key = get_or_create_hmac_key()?;
@@ -240,8 +316,16 @@ impl PersistentState {
             )
         })?;
 
+        // Best-effort ACL hardening on Windows. The state file is already persisted
+        // atomically at this point, so a hardening failure is a security warning, not a
+        // persistence failure. We do not lose persisted state because hardening refused.
         #[cfg(windows)]
-        let _ = crate::platform::ensure_secure_dacl(&path);
+        if let Err(e) = crate::platform::ensure_secure_dacl(&path) {
+            eprintln!(
+                "[WARN] State file written but ACL hardening failed: {}. File is persisted; review its permissions.",
+                e
+            );
+        }
 
         Ok(())
     }
