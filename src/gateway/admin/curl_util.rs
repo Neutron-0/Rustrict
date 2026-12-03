@@ -18,12 +18,12 @@ pub fn find_curl() -> Result<PathBuf, AdminError> {
     {
         if let Ok(sysroot) = std::env::var("SystemRoot") {
             let candidate = PathBuf::from(sysroot).join(r"System32\curl.exe");
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Ok(candidate);
             }
         }
         let default_sys32 = PathBuf::from(r"C:\Windows\System32\curl.exe");
-        if default_sys32.exists() {
+        if default_sys32.is_file() {
             return Ok(default_sys32);
         }
     }
@@ -32,7 +32,7 @@ pub fn find_curl() -> Result<PathBuf, AdminError> {
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in path_var.split(':') {
             let candidate = Path::new(dir.trim()).join("curl");
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Ok(candidate);
             }
         }
@@ -78,11 +78,31 @@ pub fn validate_endpoint_security(
     if url.starts_with("http://") {
         if allow_insecure_localhost {
             let without_proto = url.strip_prefix("http://").unwrap_or("");
-            let host_part = without_proto
-                .split(&['/', ':', '?'][..])
-                .next()
-                .unwrap_or("");
-            if host_part == "127.0.0.1" || host_part == "localhost" || host_part == "[::1]" {
+            let host_part = if let Some(rest) = without_proto.strip_prefix('[') {
+                if let Some(end_bracket) = rest.find(']') {
+                    let after = &rest[end_bracket + 1..];
+                    if after.is_empty()
+                        || after.starts_with(':')
+                        || after.starts_with('/')
+                        || after.starts_with('?')
+                    {
+                        &without_proto[..end_bracket + 2]
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                }
+            } else {
+                without_proto
+                    .split(&['/', ':', '?'][..])
+                    .next()
+                    .unwrap_or("")
+            };
+            if host_part.eq_ignore_ascii_case("127.0.0.1")
+                || host_part.eq_ignore_ascii_case("localhost")
+                || host_part.eq_ignore_ascii_case("[::1]")
+            {
                 return Ok(());
             }
         }
@@ -139,7 +159,12 @@ impl AutoCleanFile {
         drop(file);
 
         #[cfg(windows)]
-        let _ = crate::platform::ensure_secure_dacl(&path);
+        crate::platform::ensure_secure_dacl(&path).map_err(|e| {
+            AdminError::CommunicationError(format!(
+                "Temporary payload written but ACL hardening failed: {}",
+                e
+            ))
+        })?;
 
         Ok(Self { path })
     }
@@ -400,6 +425,9 @@ mod tests {
         assert!(validate_endpoint_security("https://192.168.1.1:443", false).is_ok());
         assert!(validate_endpoint_security("http://127.0.0.1:8080", true).is_ok());
         assert!(validate_endpoint_security("http://localhost:8080", true).is_ok());
+        assert!(validate_endpoint_security("http://[::1]:8080/ubus", true).is_ok());
+        assert!(validate_endpoint_security("http://[::1]/ubus", true).is_ok());
+        assert!(validate_endpoint_security("http://[::1].evil.com:8080", true).is_err());
         assert!(validate_endpoint_security("http://192.168.1.1:80", true).is_err());
         assert!(validate_endpoint_security("http://192.168.1.1:80", false).is_err());
         assert!(validate_endpoint_security("ftp://192.168.1.1:21", false).is_err());

@@ -14,8 +14,8 @@ use crate::gateway::admin::capabilities::{CapabilityClassification, RouterCapabi
 use crate::gateway::admin::credentials::RouterCredentials;
 use crate::gateway::admin::openwrt::parse_policy_timestamps;
 use crate::gateway::admin::plan::{
-    ActivePolicyStatus, AdminError, OperationPlan, OperationPlanRequest, PolicyDuration,
-    PolicyScope, RouterIdentity,
+    management_plane_safe_for, ActivePolicyStatus, AdminError, EnforcementScope, OperationPlan,
+    OperationPlanRequest, PolicyDuration, PolicyScope, RouterIdentity,
 };
 use crate::gateway::admin::provider::RouterAdminProvider;
 use crate::types::MacAddress;
@@ -907,7 +907,13 @@ impl RouterAdminProvider for UnifiAdminProvider {
             auth_established: self.is_authenticated(),
             expected_wan_impact: "Outbound internet transit rejected by UniFi Traffic Rules engine; targeted devices cannot access WAN".into(),
             expected_lan_impact: "Controller management interface and intra-LAN local traffic remain 100% accessible".into(),
-            management_plane_safe: true,
+            // Rules are UniFi traffic rules with `traffic: INTERNET`, i.e. WAN egress only;
+            // controller management and intra-LAN traffic are never matched.
+            management_plane_safe: management_plane_safe_for(
+                EnforcementScope::ForwardPathOnly,
+                &req.scope,
+                self.target_ip,
+            ),
             recovery_mechanism: recovery,
             uncertainties_and_risks: risks,
             is_dry_run: true,
@@ -1110,7 +1116,9 @@ impl RouterAdminProvider for UnifiAdminProvider {
             .transport
             .request(&self.endpoint, "GET", &path, None, Some(creds))?;
 
+        let mut matched_rules = Vec::new();
         let mut resumed_ids = Vec::new();
+        let mut delete_errors = Vec::new();
 
         if let Some(arr) = resp.get("data").and_then(|d| d.as_array()) {
             for rule in arr {
@@ -1125,29 +1133,62 @@ impl RouterAdminProvider for UnifiAdminProvider {
                 let rule_id = rule.get("_id").and_then(|i| i.as_str()).unwrap_or("");
                 let matches = match scope {
                     PolicyScope::NetworkWide => true,
-                    PolicyScope::SpecificTargets(targets) => targets
-                        .iter()
-                        .any(|t| desc.contains(&t.to_string().replace('.', "_"))),
+                    PolicyScope::SpecificTargets(targets) => {
+                        let desc_match = targets
+                            .iter()
+                            .any(|t| desc.contains(&t.to_string().replace('.', "_")));
+                        let device_match = rule
+                            .get("target_devices")
+                            .and_then(|td| td.as_array())
+                            .is_some_and(|devices| {
+                                devices.iter().any(|d| {
+                                    d.get("matching_target").and_then(|m| m.as_str()) == Some("IP")
+                                        && d.get("value").and_then(|v| v.as_str()).is_some_and(
+                                            |ip_s| targets.iter().any(|t| t.to_string() == ip_s),
+                                        )
+                                })
+                            });
+                        desc_match || device_match
+                    }
                 };
 
                 if matches && !rule_id.is_empty() {
-                    let del_path = self.build_trafficrule_path(Some(rule_id));
-                    self.transport.request(
-                        &self.endpoint,
-                        "DELETE",
-                        &del_path,
-                        None,
-                        Some(creds),
-                    )?;
-                    resumed_ids.push(rule_id.to_string());
+                    matched_rules.push(rule_id.to_string());
                 }
             }
         }
 
-        if resumed_ids.is_empty() {
+        if matched_rules.is_empty() {
             return Err(AdminError::PolicyNotFound(
                 "No active UniFi Traffic Rule found matching the specified scope".into(),
             ));
+        }
+
+        for rule_id in &matched_rules {
+            let del_path = self.build_trafficrule_path(Some(rule_id));
+            match self
+                .transport
+                .request(&self.endpoint, "DELETE", &del_path, None, Some(creds))
+            {
+                Ok(_) => resumed_ids.push(rule_id.clone()),
+                Err(e) => delete_errors.push(format!("Rule '{}': {}", rule_id, e)),
+            }
+        }
+
+        if !delete_errors.is_empty() {
+            if resumed_ids.is_empty() {
+                return Err(AdminError::TransactionFailed(format!(
+                    "Failed to delete UniFi Traffic Rule(s): {}",
+                    delete_errors.join("; ")
+                )));
+            } else {
+                return Err(AdminError::RollbackFailed {
+                    applied_targets: resumed_ids,
+                    failed_target: "partial_resume".to_string(),
+                    original_error: delete_errors.first().cloned().unwrap_or_default(),
+                    rollback_errors: delete_errors,
+                });
+            }
         }
 
         // Clean local tracking

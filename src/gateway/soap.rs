@@ -156,12 +156,21 @@ impl SoapClient {
             .write_all(req.as_bytes())
             .map_err(|e| format!("Failed to write SOAP request: {}", e))?;
 
+        // Bound the response so a hostile or broken gateway cannot stream the
+        // process out of memory (the read timeout restarts on every read).
+        const MAX_SOAP_BODY: usize = 256 * 1024;
         let mut buf = Vec::new();
         let mut temp = [0u8; 4096];
         loop {
             match stream.read(&mut temp) {
                 Ok(0) => break,
-                Ok(n) => buf.extend_from_slice(&temp[..n]),
+                Ok(n) => {
+                    buf.extend_from_slice(&temp[..n]);
+                    if buf.len() >= MAX_SOAP_BODY {
+                        buf.truncate(MAX_SOAP_BODY);
+                        break;
+                    }
+                }
                 Err(_) => break,
             }
         }

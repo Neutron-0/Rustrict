@@ -79,7 +79,9 @@ impl ConfigBackupEngine {
             .collect();
 
         ConfigDiff {
-            identical: removed_lines.is_empty() && added_lines.is_empty(),
+            // Set membership cannot detect reordering or duplicate-line changes,
+            // so "identical" is defined by the content fingerprint instead.
+            identical: a.sha256 == b.sha256 && a.raw_content == b.raw_content,
             added_lines,
             removed_lines,
         }

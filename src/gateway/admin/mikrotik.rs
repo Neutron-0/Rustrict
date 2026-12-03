@@ -11,8 +11,8 @@ use crate::gateway::admin::capabilities::{CapabilityClassification, RouterCapabi
 use crate::gateway::admin::credentials::RouterCredentials;
 use crate::gateway::admin::openwrt::parse_policy_timestamps;
 use crate::gateway::admin::plan::{
-    ActivePolicyStatus, AdminError, OperationPlan, OperationPlanRequest, PolicyDuration,
-    PolicyPersistence, PolicyScope, RouterIdentity,
+    management_plane_safe_for, ActivePolicyStatus, AdminError, EnforcementScope, OperationPlan,
+    OperationPlanRequest, PolicyDuration, PolicyPersistence, PolicyScope, RouterIdentity,
 };
 use crate::gateway::admin::provider::RouterAdminProvider;
 
@@ -976,7 +976,13 @@ impl RouterAdminProvider for MikroTikAdminProvider {
             auth_established: self.is_authenticated(),
             expected_wan_impact: "Outbound internet transit rejected; client packets receive ICMP network-unreachable".into(),
             expected_lan_impact: "Router input chain untouched (WinBox/WebFig/REST/SSH 100% accessible). Internet forward transit rejected; intra-LAN bridged traffic unaffected.".to_string(),
-            management_plane_safe: true,
+            // Every rule is `chain: forward`, so the router's input chain (WinBox/WebFig/REST/SSH)
+            // is never matched.
+            management_plane_safe: management_plane_safe_for(
+                EnforcementScope::ForwardPathOnly,
+                &req.scope,
+                self.target_ip,
+            ),
             recovery_mechanism: recovery,
             uncertainties_and_risks: risks,
             is_dry_run: true,
@@ -1279,7 +1285,9 @@ impl RouterAdminProvider for MikroTikAdminProvider {
             ));
         }
 
-        for id in &to_delete {
+        let mut succeeded_ids = Vec::new();
+        let mut delete_errors = Vec::new();
+        for (id, resumed_id) in to_delete.iter().zip(resumed_ids.iter()) {
             let delete_res = self.transport.request(
                 &self.endpoint,
                 "DELETE",
@@ -1288,15 +1296,29 @@ impl RouterAdminProvider for MikroTikAdminProvider {
                 Some(creds),
             );
 
-            if let Err(e) = delete_res {
-                return Err(AdminError::TransactionFailed(format!(
-                    "Failed to delete firewall rule '{}' on MikroTik: {}",
-                    id, e
-                )));
+            match delete_res {
+                Ok(_) => succeeded_ids.push(resumed_id.clone()),
+                Err(e) => delete_errors.push(format!("Rule '{}': {}", id, e)),
             }
         }
 
-        Ok(resumed_ids)
+        if !delete_errors.is_empty() {
+            if succeeded_ids.is_empty() {
+                return Err(AdminError::TransactionFailed(format!(
+                    "Failed to delete firewall rule(s) on MikroTik: {}",
+                    delete_errors.join("; ")
+                )));
+            } else {
+                return Err(AdminError::RollbackFailed {
+                    applied_targets: succeeded_ids,
+                    failed_target: "partial_resume".to_string(),
+                    original_error: delete_errors.first().cloned().unwrap_or_default(),
+                    rollback_errors: delete_errors,
+                });
+            }
+        }
+
+        Ok(succeeded_ids)
     }
 
     fn resume_all(&self) -> Result<Vec<String>, AdminError> {

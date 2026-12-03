@@ -9,8 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::gateway::admin::capabilities::{CapabilityClassification, RouterCapabilityMatrix};
 use crate::gateway::admin::credentials::RouterCredentials;
 use crate::gateway::admin::plan::{
-    ActivePolicyStatus, AdminError, OperationPlan, OperationPlanRequest, PolicyDuration,
-    PolicyPersistence, PolicyScope, RouterIdentity,
+    management_plane_safe_for, ActivePolicyStatus, AdminError, EnforcementScope, OperationPlan,
+    OperationPlanRequest, PolicyDuration, PolicyPersistence, PolicyScope, RouterIdentity,
 };
 use crate::gateway::admin::provider::RouterAdminProvider;
 
@@ -57,14 +57,7 @@ impl OpenWrtTransport for HttpOpenWrtTransport {
         params: Value,
         session_id: &str,
     ) -> Result<Value, AdminError> {
-        let parsed_url = parse_endpoint_url(endpoint)?;
-        let mut stream = TcpStream::connect_timeout(&parsed_url.socket_addr, self.timeout)
-            .map_err(|e| {
-                AdminError::Timeout(format!("Connection to OpenWrt router timed out: {}", e))
-            })?;
-
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
+        crate::gateway::admin::curl_util::validate_endpoint_security(endpoint, true)?;
 
         let rpc_body = json!({
             "jsonrpc": "2.0",
@@ -77,8 +70,121 @@ impl OpenWrtTransport for HttpOpenWrtTransport {
                 params
             ]
         });
-
         let body_str = rpc_body.to_string();
+
+        if endpoint.starts_with("https://") {
+            let curl_bin = crate::gateway::admin::curl_util::find_curl()?;
+            let safe_url = crate::gateway::admin::curl_util::escape_curl_config_value(endpoint)?;
+            let timeout_secs = self.timeout.as_secs().max(1);
+            let curl_cfg = format!(
+                "url = \"{}\"\n\
+                 request = \"POST\"\n\
+                 header = \"Content-Type: application/json\"\n\
+                 max-time = {}\n\
+                 silent\n\
+                 show-error\n",
+                safe_url, timeout_secs
+            );
+
+            let payload_file = crate::gateway::admin::curl_util::AutoCleanFile::create(
+                "rustrict_openwrt",
+                ".json",
+                body_str.as_bytes(),
+            )?;
+
+            let mut child = std::process::Command::new(&curl_bin)
+                .arg("--config")
+                .arg("-")
+                .arg("--data-binary")
+                .arg(format!("@{}", payload_file.path().display()))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .map_err(|e| {
+                    AdminError::CommunicationError(format!(
+                        "Failed to invoke native curl.exe for OpenWrt HTTPS RPC: {}",
+                        e
+                    ))
+                })?;
+
+            let mut cfg_bytes = curl_cfg.into_bytes();
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&cfg_bytes);
+            }
+            crate::gateway::admin::credentials::zero_slice(&mut cfg_bytes);
+
+            let output = crate::gateway::admin::curl_util::wait_child_bounded(
+                child,
+                2 * 1024 * 1024,
+                self.timeout.max(Duration::from_secs(5)) + Duration::from_secs(2),
+                "OpenWrt HTTPS RPC",
+            )?;
+
+            if output.exit_code != 0 {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if stderr.contains("SSL")
+                    || stderr.contains("certificate")
+                    || stderr.contains("schannel")
+                {
+                    return Err(AdminError::SecurityViolation(format!(
+                        "OpenWrt HTTPS TLS verification failed: {}",
+                        stderr.trim()
+                    )));
+                }
+                return Err(AdminError::CommunicationError(format!(
+                    "OpenWrt HTTPS RPC failed (code {}): {}",
+                    output.exit_code,
+                    stderr.trim()
+                )));
+            }
+
+            let parsed: Value = serde_json::from_slice(&output.stdout).map_err(|e| {
+                AdminError::CommunicationError(format!(
+                    "Invalid JSON-RPC response from OpenWrt HTTPS endpoint: {}",
+                    e
+                ))
+            })?;
+
+            if let Some(arr) = parsed.get("result").and_then(|r| r.as_array()) {
+                if arr.is_empty() {
+                    return Err(AdminError::CommunicationError(
+                        "Empty result array in ubus response".into(),
+                    ));
+                }
+                let code = arr[0].as_i64().unwrap_or(-1);
+                if code == 6 {
+                    return Err(AdminError::AuthenticationFailed(
+                        "OpenWrt ubus permission denied or session expired (code 6)".into(),
+                    ));
+                } else if code != 0 {
+                    return Err(AdminError::CommunicationError(format!(
+                        "OpenWrt ubus call failed with status code {}",
+                        code
+                    )));
+                }
+                return Ok(arr.get(1).cloned().unwrap_or(Value::Null));
+            }
+
+            if let Some(err) = parsed.get("error") {
+                return Err(AdminError::CommunicationError(format!(
+                    "OpenWrt JSON-RPC error: {}",
+                    err
+                )));
+            }
+
+            return Ok(parsed);
+        }
+
+        let parsed_url = parse_endpoint_url(endpoint)?;
+        let mut stream = TcpStream::connect_timeout(&parsed_url.socket_addr, self.timeout)
+            .map_err(|e| {
+                AdminError::Timeout(format!("Connection to OpenWrt router timed out: {}", e))
+            })?;
+
+        let _ = stream.set_read_timeout(Some(self.timeout));
+        let _ = stream.set_write_timeout(Some(self.timeout));
+
         let request = format!(
             "POST {} HTTP/1.1\r\n\
              Host: {}\r\n\
@@ -196,6 +302,7 @@ fn parse_endpoint_url(endpoint: &str) -> Result<ParsedEndpoint, AdminError> {
             "Endpoint URL contains invalid control characters (CRLF)".into(),
         ));
     }
+    let is_https = endpoint.starts_with("https://");
     let clean = endpoint
         .trim_start_matches("http://")
         .trim_start_matches("https://");
@@ -212,7 +319,7 @@ fn parse_endpoint_url(endpoint: &str) -> Result<ParsedEndpoint, AdminError> {
         })?;
         (ip, p)
     } else {
-        (host_port, 80)
+        (host_port, if is_https { 443 } else { 80 })
     };
 
     let ip: Ipv4Addr = ip_str.parse().map_err(|_| {
@@ -553,8 +660,12 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
             return Err(AdminError::Timeout("Identity probe timed out".into()));
         }
 
-        if let Some(cached) = self.discovered_identity.read().clone() {
-            return Ok(cached);
+        // Never serve a cached identity on a lapsed session: the registry treats a cached
+        // identity as proof the provider is authenticated, so refresh the session first.
+        if self.is_authenticated() {
+            if let Some(cached) = self.discovered_identity.read().clone() {
+                return Ok(cached);
+            }
         }
 
         let session = self.get_valid_session()?;
@@ -702,7 +813,13 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
             expected_lan_impact:
                 "Intra-LAN traffic and router management ports (80, 443, 22) remain 100% accessible"
                     .into(),
-            management_plane_safe: true,
+            // Network-wide rules are `src: lan, dest: wan` and per-device rules set `src_ip` in
+            // the forward path, so the router's own management traffic is never matched.
+            management_plane_safe: management_plane_safe_for(
+                EnforcementScope::ForwardPathOnly,
+                &req.scope,
+                self.target_ip,
+            ),
             recovery_mechanism: recovery,
             uncertainties_and_risks: risks,
             is_dry_run: true,
@@ -744,10 +861,10 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
                     if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
                         PolicyScope::SpecificTargets(vec![ip])
                     } else {
-                        PolicyScope::NetworkWide
+                        continue;
                     }
                 } else {
-                    PolicyScope::NetworkWide
+                    continue;
                 };
 
                 active.push(ActivePolicyStatus::new(
@@ -939,7 +1056,7 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
             &self.endpoint,
             "uci",
             "apply",
-            json!({ "rollback": true, "timeout": 30 }),
+            json!({ "rollback": false }),
             &session,
         );
 
@@ -1020,9 +1137,9 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
             ));
         }
 
-        // Delete matching UCI sections
+        // Delete matching UCI sections, reverting staged deletes if any delete fails
         for section in &sections_to_delete {
-            let _ = self.transport.call(
+            if let Err(e) = self.transport.call(
                 &self.endpoint,
                 "uci",
                 "delete",
@@ -1031,10 +1148,22 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
                     "section": section
                 }),
                 &session,
-            );
+            ) {
+                let _ = self.transport.call(
+                    &self.endpoint,
+                    "uci",
+                    "revert",
+                    json!({ "config": "firewall" }),
+                    &session,
+                );
+                return Err(AdminError::TransactionFailed(format!(
+                    "Failed to delete UCI section '{}' (reverted): {}",
+                    section, e
+                )));
+            }
         }
 
-        // Commit and apply with rollback
+        // Commit and apply
         let commit_res = self.transport.call(
             &self.endpoint,
             "uci",
@@ -1057,13 +1186,18 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
             )));
         }
 
-        let _ = self.transport.call(
+        if let Err(e) = self.transport.call(
             &self.endpoint,
             "uci",
             "apply",
-            json!({ "rollback": true, "timeout": 30 }),
+            json!({ "rollback": false }),
             &session,
-        );
+        ) {
+            return Err(AdminError::TransactionFailed(format!(
+                "Committed deletion but failed to apply UCI firewall reload: {}",
+                e
+            )));
+        }
 
         Ok(resumed_ids)
     }
@@ -1210,13 +1344,18 @@ impl RouterAdminProvider for OpenWrtAdminProvider {
             )));
         }
 
-        let _ = self.transport.call(
+        if let Err(e) = self.transport.call(
             &self.endpoint,
             "uci",
             "apply",
-            json!({ "rollback": true, "timeout": 30 }),
+            json!({ "rollback": false }),
             &session,
-        );
+        ) {
+            return Err(AdminError::TransactionFailed(format!(
+                "Committed duration update but failed to apply UCI firewall reload: {}",
+                e
+            )));
+        }
 
         Ok(ActivePolicyStatus::new(
             policy_id,
@@ -1544,5 +1683,34 @@ impl OpenWrtTransport for MockOpenWrtTransport {
 
     fn transport_name(&self) -> &'static str {
         "Mock"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_endpoint_url_scheme_port_defaults() {
+        let https = parse_endpoint_url("https://192.168.1.1/ubus").unwrap();
+        assert_eq!(https.socket_addr.port(), 443);
+
+        let http = parse_endpoint_url("http://127.0.0.1/ubus").unwrap();
+        assert_eq!(http.socket_addr.port(), 80);
+    }
+
+    #[test]
+    fn test_http_openwrt_transport_rejects_non_loopback_cleartext() {
+        let transport = HttpOpenWrtTransport::default();
+        let err = transport
+            .call(
+                "http://192.168.1.1:80/ubus",
+                "session",
+                "login",
+                json!({}),
+                "00000000000000000000000000000000",
+            )
+            .unwrap_err();
+        assert!(matches!(err, AdminError::SecurityViolation(_)));
     }
 }

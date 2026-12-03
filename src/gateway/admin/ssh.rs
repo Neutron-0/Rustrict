@@ -1,6 +1,7 @@
 use parking_lot::RwLock;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,33 +22,40 @@ pub fn find_ssh_client() -> Result<PathBuf, AdminError> {
         // 1. Check SystemRoot / WINDIR System32\OpenSSH\ssh.exe
         if let Ok(sysroot) = std::env::var("SystemRoot") {
             let candidate = PathBuf::from(sysroot).join(r"System32\OpenSSH\ssh.exe");
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Ok(candidate);
             }
         }
         if let Ok(windir) = std::env::var("WINDIR") {
             let candidate = PathBuf::from(windir).join(r"System32\OpenSSH\ssh.exe");
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Ok(candidate);
             }
         }
         let default_sys32 = PathBuf::from(r"C:\Windows\System32\OpenSSH\ssh.exe");
-        if default_sys32.exists() {
+        if default_sys32.is_file() {
             return Ok(default_sys32);
         }
     }
 
-    // 2. Search in PATH
+    // 2. Search in PATH (skip empty or relative directories like '.' to prevent CWD hijacking)
     if let Ok(path_var) = std::env::var("PATH") {
         let separator = if cfg!(windows) { ';' } else { ':' };
         for dir in path_var.split(separator) {
-            let p = Path::new(dir.trim());
+            let trimmed = dir.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = Path::new(trimmed);
+            if !p.is_absolute() {
+                continue;
+            }
             #[cfg(windows)]
             let candidate = p.join("ssh.exe");
             #[cfg(not(windows))]
             let candidate = p.join("ssh");
 
-            if candidate.exists() {
+            if candidate.is_file() {
                 return Ok(candidate);
             }
         }
@@ -194,10 +202,16 @@ impl SshCommandExecutor for ProcessSshExecutor {
         let mut temp_kh_file = None;
         let effective_kh_path = if let Some(ref pinned) = config.pinned_host_key {
             let temp_dir = std::env::temp_dir();
+            // Random suffix + create_new(): a predictable name in a shared temp
+            // directory lets another local user pre-create or replace the pin.
+            let mut nonce = [0u8; 8];
+            let _ = getrandom::getrandom(&mut nonce);
+            let nonce: String = nonce.iter().map(|b| format!("{:02x}", b)).collect();
             let kh_path = temp_dir.join(format!(
-                "rustrict_kh_{}_{}.tmp",
+                "rustrict_kh_{}_{}_{}.tmp",
                 config.host.to_string().replace('.', "_"),
-                config.port
+                config.port,
+                nonce
             ));
             let entry = if pinned.contains(' ')
                 && (pinned.starts_with('[') || pinned.starts_with(&config.host.to_string()))
@@ -206,7 +220,25 @@ impl SshCommandExecutor for ProcessSshExecutor {
             } else {
                 format!("[{}]:{} {}\n", config.host, config.port, pinned)
             };
-            let _ = fs::write(&kh_path, entry);
+            let write_res = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&kh_path)
+                .and_then(|mut f| f.write_all(entry.as_bytes()));
+            if let Err(e) = write_res {
+                return Err(AdminError::CommunicationError(format!(
+                    "Failed to create pinned host-key file: {}",
+                    e
+                )));
+            }
+            #[cfg(windows)]
+            if let Err(e) = crate::platform::ensure_secure_dacl(&kh_path) {
+                let _ = fs::remove_file(&kh_path);
+                return Err(AdminError::CommunicationError(format!(
+                    "Pinned host-key file was created with insecure ACLs: {}",
+                    e
+                )));
+            }
             temp_kh_file = Some(kh_path.clone());
             Some(kh_path)
         } else {
@@ -225,8 +257,9 @@ impl SshCommandExecutor for ProcessSshExecutor {
         cmd.arg("-o").arg("StrictHostKeyChecking=yes");
 
         if let Some(ref kh) = effective_kh_path {
+            cmd.arg("-o").arg("GlobalKnownHostsFile=none");
             cmd.arg("-o")
-                .arg(format!("UserKnownHostsFile={}", kh.display()));
+                .arg(format!("UserKnownHostsFile=\"{}\"", kh.display()));
         }
 
         if let Some(ref key) = config.key_path {

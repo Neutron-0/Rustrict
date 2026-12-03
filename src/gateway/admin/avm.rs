@@ -12,8 +12,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::gateway::admin::capabilities::{CapabilityClassification, RouterCapabilityMatrix};
 use crate::gateway::admin::credentials::RouterCredentials;
 use crate::gateway::admin::plan::{
-    ActivePolicyStatus, AdminError, OperationPlan, OperationPlanRequest, PolicyDuration,
-    PolicyScope, RouterIdentity,
+    management_plane_safe_for, ActivePolicyStatus, AdminError, EnforcementScope, OperationPlan,
+    OperationPlanRequest, PolicyDuration, PolicyScope, RouterIdentity,
 };
 use crate::gateway::admin::provider::RouterAdminProvider;
 use crate::gateway::hosts::GatewayHostEntry;
@@ -1327,7 +1327,13 @@ impl RouterAdminProvider for AvmAdminProvider {
             auth_established: self.is_authenticated(),
             expected_wan_impact: "Restricted devices lose outbound IPv4 WAN access via AVM HostFilter profile; dual-stack IPv6 is NOT restricted.".into(),
             expected_lan_impact: "Router administration (HTTP 80/443, TR-064 49000/49443) and local intra-LAN communication remain 100% accessible.".into(),
-            management_plane_safe: true,
+            // Rules are AVM host filters (`DisallowWANAccessByIP`): WAN egress only, and the
+            // network-wide path explicitly skips the router's own address.
+            management_plane_safe: management_plane_safe_for(
+                EnforcementScope::ForwardPathOnly,
+                &req.scope,
+                self.target_ip,
+            ),
             recovery_mechanism: recovery,
             uncertainties_and_risks: risks,
             is_dry_run: true,

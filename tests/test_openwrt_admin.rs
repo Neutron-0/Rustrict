@@ -77,6 +77,44 @@ fn test_openwrt_identity_verification() {
 }
 
 #[test]
+fn test_openwrt_detect_identity_reauthenticates_when_session_expired() {
+    let (provider, transport) = create_mock_openwrt();
+
+    // Establish a session and cache the discovered identity while authenticated.
+    provider.login().unwrap();
+    let cached = provider
+        .detect_identity()
+        .expect("Identity probe should succeed on a fresh session");
+    assert!(provider.is_authenticated());
+
+    // Lapse the session: set_credentials clears the session token and expiry but leaves
+    // the discovered identity cached. Re-authentication is now required.
+    provider.set_credentials(RouterCredentials::new("root", "admin_password"));
+    assert!(!provider.is_authenticated());
+
+    // With re-authentication failing, the probe must surface the auth error instead of
+    // serving the cached identity on the lapsed session.
+    transport.simulate_auth_fail.store(true, Ordering::SeqCst);
+    let err = provider
+        .detect_identity()
+        .expect_err("Expired session must not serve the cached identity");
+    assert!(
+        matches!(err, AdminError::AuthenticationFailed(_)),
+        "Expected AuthenticationFailed from the re-authentication attempt, got: {:?}",
+        err
+    );
+
+    // Once authentication succeeds again, the probe re-probes and returns the identity.
+    transport.simulate_auth_fail.store(false, Ordering::SeqCst);
+    let refreshed = provider
+        .detect_identity()
+        .expect("Identity probe should re-authenticate and succeed");
+    assert!(provider.is_authenticated());
+    assert_eq!(refreshed.model_name, cached.model_name);
+    assert_eq!(refreshed.firmware_version, cached.firmware_version);
+}
+
+#[test]
 fn test_openwrt_unsupported_firmware_rejection() {
     let (provider, transport) = create_mock_openwrt();
     transport.simulate_non_openwrt.store(true, Ordering::SeqCst);
