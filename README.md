@@ -227,7 +227,7 @@ compile_error!("Rustrict is built specifically for Windows (Windows 10/11 x64)."
 | `enable_ip_forwarding()` | PowerShell `Set-NetIPInterface -Forwarding Enabled` | Required for MITM packet forwarding |
 | `disable_ip_forwarding()` | PowerShell `Set-NetIPInterface -Forwarding Disabled` | Clean shutdown restoration |
 
-**The build system** (`build.rs`) automatically locates and bundles WinDivert binaries (`WinDivert.dll`, `WinDivert64.sys`) from Anaconda/pip `pydivert` site-packages or local directories into the target output folder.
+**The build system** (`build.rs`) bundles the WinDivert runtime (`WinDivert.dll`, `WinDivert64.sys`) from the local `drivers/` tree into the target output folder during compilation.
 
 ---
 
@@ -413,10 +413,10 @@ flowchart TD
         IPParse --> RuleCheck
         RuleCheck -->|Limited: Outbound| ULBucket
         RuleCheck -->|Limited: Inbound| DLBucket
-        ULBucket -->|Tokens Available| Forward
-        ULBucket -->|Tokens Exhausted| DivertDrop
-        DLBucket -->|Tokens Available| Forward
-        DLBucket -->|Tokens Exhausted| DivertDrop
+        ULBucket -->|Tokens available| Forward
+        ULBucket -->|Queue delay > 5s| DivertDrop
+        DLBucket -->|Tokens available| Forward
+        DLBucket -->|Queue delay > 5s| DivertDrop
         RuleCheck -->|No Rule| Forward
     end
 
@@ -435,15 +435,17 @@ flowchart TD
 The `TokenBucket` implements a classic token-bucket algorithm with high-resolution timing:
 
 ```
-Capacity (burst) = rate_bps * 2 (default)
+Capacity (burst) = max(25% of one second's traffic, one full MTU frame)
 Refill rate      = rate_bps bits/second
-Consumption      = packet_size_bytes * 8 bits per packet
+Consumption      = (packet_len + 38 bytes framing) * 8 bits per packet
 
 For each intercepted packet:
   1. elapsed = now - last_refill
   2. tokens += elapsed * rate_bps (capped at capacity)
-  3. if tokens >= packet_bits: consume → FORWARD
-  4. else: DROP (throttle)
+  3. if tokens >= packet_bits: debit tokens → FORWARD immediately
+  4. else: wait = (packet_bits - tokens) / rate_bps
+     - wait <= 5s → debit tokens (may go negative), queue the packet for that delay
+     - wait  > 5s → DROP without debiting
 ```
 
 #### ARP Restoration on Cleanup
@@ -754,12 +756,15 @@ sequenceDiagram
         WD->>Limiter: Intercepted IPv4 packet
         Limiter->>Limiter: Extract src/dst IP from IPv4 header
         alt Packet destined for 192.168.18.50 (download)
-            Limiter->>TB: try_consume(packet_bits)
-            alt Tokens available
-                TB-->>Limiter: true
+            Limiter->>TB: consume_or_wait(packet_bits)
+            alt Immediate
+                TB-->>Limiter: forward now
                 Limiter->>WD: WinDivertSend (forward packet)
-            else Tokens exhausted
-                TB-->>Limiter: false
+            else Delay(d)
+                TB-->>Limiter: queue for d (token already debited)
+                Note over Limiter: Paced send by the delay worker
+            else Drop
+                TB-->>Limiter: queued delay would exceed 5s
                 Note over Limiter: Packet DROPPED (throttled)
             end
         else Unrelated packet
@@ -913,7 +918,7 @@ cd rustrict
 # Build optimized release binary
 cargo build --release
 
-# Run the automated test suite (400+ tests across workspace test binaries)
+# Run the automated test suite (workspace test binaries; run `cargo test` to verify)
 cargo test
 
 # Launch in Standard Mode (Administrator terminal required)
@@ -939,7 +944,7 @@ rustrict/
 │
 ├── src/
 │   ├── main.rs                   # Binary entry point: banner, elevation check, REPL launch
-│   ├── lib.rs                    # Library root: exports all 11 modules
+│   ├── lib.rs                    # Library root: exports all 16 modules
 │   ├── types.rs                  # Core types: MacAddress, Host, BitRate, Direction, HostStatus, NameSource
 │   │
 │   ├── cli/
@@ -1010,58 +1015,99 @@ rustrict/
 │   └── state.rs                  # PersistentState: JSON serialization for durable block rules
 │
 └── tests/
-    ├── unit_tests.rs             # MAC formatting, OUI lookup, BitRate parsing, TokenBucket, ARP crafting, Deauth, EAPOL
-    ├── test_assessment.rs        # Offensive assessment: CIDR containment, ScopeManager strict rules, port parsing, SARIF/JSON/Markdown
-    ├── test_fixes.rs             # Regression tests: BitRate overflow, mDNS echo, HTML title Unicode, SOAP prefixes, LLMNR, diagnostics
-    ├── test_dhcp.rs              # DHCP Option 12 packet parsing
-    ├── test_smb.rs               # SMB2 NTLMSSP Type 2 challenge parsing
-    ├── test_tls.rs               # X.509 certificate CN extraction
-    ├── test_gateway.rs           # SOAP XML parsing, SSDP header parsing, GatewayHostEntry construction
-    └── test_target_resolution.rs # Target resolver: ID/IP/mixed/all, dedup, fresh rescan, persistence roundtrip
+    ├── test_api_server.rs                # REST API & WebSocket auth, origin validation, body limits, route security
+    ├── test_arp_guard.rs                 # ARP guard netsh neighbor-lock command formatting
+    ├── test_assessment.rs                # CIDR containment, scope strict rules, port parsing, fault profiles, SARIF/JSON/Markdown export
+    ├── test_attack_graph.rs              # Attack-graph pathfinding to crown-jewel targets
+    ├── test_avm_admin.rs                 # FRITZ!Box TR-064 SOAP admin, Digest auth, HostFilter pause/resume
+    ├── test_batched_readiness.rs         # Centralized admission contract, saved-scope sanitization, atomic rollback, router-lab mode
+    ├── test_cli_confirmation.rs          # Operator confirmation workflows, --yes auto-confirm, cancellation, evidence validation
+    ├── test_cli_server_sync.rs           # CLI host and event synchronization to the server bridge
+    ├── test_config_backup.rs             # Router config snapshot creation, diffing, and serialization
+    ├── test_convenience_commands.rs      # Multi-target parsing, scope aliases, spoofer status synchronization
+    ├── test_dhcp.rs                      # DHCP Option 12 (Host Name) extraction from raw BOOTP bytes
+    ├── test_dhcp_dns.rs                  # Router DHCP lease management and DNS forwarding rules against a mock provider
+    ├── test_diagnostics.rs               # Read-only diagnostics, export schema, secret sanitization
+    ├── test_dissectors.rs                # DNS query and TLS SNI dissector parsing
+    ├── test_divert_filter.rs             # WinDivert target-scoped filter compilation
+    ├── test_divert_flow_integration.rs   # 5-tuple flow tracking through the divert observation path
+    ├── test_dns_heuristics.rs            # DNS anomaly heuristic evaluation
+    ├── test_event_bus.rs                 # Server event bus publish/subscribe
+    ├── test_fixes.rs                     # Regression tests: BitRate overflow, mDNS echo, SOAP tag prefixes, LLMNR, diagnostics
+    ├── test_flow_tracker.rs              # 5-tuple flow recording and snapshots
+    ├── test_gateway.rs                   # SOAP/SSDP parser helpers and GatewayHostEntry construction
+    ├── test_limit_blackhole.rs           # Blackhole-mode limit/block guard behavior
+    ├── test_mikrotik_admin.rs            # RouterOS v7 REST admin, HTTPS enforcement, recovery watchdog, atomic rollback
+    ├── test_nat_routes.rs                # Port forwarding and static route management against a mock provider
+    ├── test_openwrt_admin.rs             # ubus JSON-RPC admin, session management, firewall4 NFT rules
+    ├── test_persistence.rs               # State load/save, HMAC envelope verification, direction migration, corrupted-state recovery
+    ├── test_policy_engine.rs             # Execution planning, gateway/controller lockout prevention, rollback
+    ├── test_policy_views.rs              # Policy table formatting and lifecycle views
+    ├── test_protocol_integration.rs      # Loopback router emulation over HTTP/REST/SOAP/SSH, retry isolation
+    ├── test_provider_contracts.rs        # Provider contract compliance, capability normalization, read-only guarantees
+    ├── test_reliability.rs               # DPAPI credential protection, memory hygiene, file locking, corrupted-state recovery
+    ├── test_router_admin.rs              # Admin baseline, mock provider auth, timeouts, scope exclusion enforcement
+    ├── test_router_credentials.rs        # DPAPI credential round-trip and zeroization
+    ├── test_router_exemption.rs          # Router-level target exemption handling
+    ├── test_router_lab_isolation.rs      # Router-lab allowlist, default-deny policy, privilege decoupling
+    ├── test_router_lab_zero_probe.rs     # Zero-probe router-lab startup and passive interface resolution
+    ├── test_safe_networking.rs           # Fail-closed forwarding/restoration invariants, hermetic scanner seams, subnet clamping
+    ├── test_scale_and_phases.rs          # Large-subnet scan phases, progress reporting, and multi-target spoofing
+    ├── test_smb.rs                       # SMB2 NTLMSSP Type 2 challenge AV_PAIR parsing
+    ├── test_spoof_detection.rs           # ARP spoof detection helpers
+    ├── test_ssh_admin.rs                 # OpenWrt SSH provider, key auth, command-injection prevention, watchdog lifecycle
+    ├── test_target_resolution.rs         # ID/IP/mixed/all resolution, dedup, fresh rescan pruning, persistence round-trip
+    ├── test_tls.rs                       # X.509 certificate Common Name extraction
+    ├── test_tunnel.rs                    # Tunnel and normalized target handling
+    ├── test_unifi_admin.rs               # UniFi HTTPS REST admin, session cookies, traffic rules, site discovery
+    ├── test_unified_admin.rs             # RouterRegistry provider dispatch and no-silent-fallback guarantees
+    ├── test_verification.rs              # Blackhole MAC properties, TokenBucket shaping/refill, strict scope, RFC 3021 clamping
+    ├── unit_tests.rs                     # MAC/OUI/BitRate/TokenBucket units, ARP frame crafting, Deauth, EAPOL detection
+    ├── support/mod.rs                    # Shared test helpers
+    └── support/router_emulator/mod.rs    # Mock router emulator used by the provider tests
 ```
 
 ---
 
 ## Test Suite
 
-Rustrict includes **400+ automated tests** across 31 test binaries covering all critical subsystems:
+Rustrict includes an automated test suite across its workspace test binaries, covering the critical subsystems below. `tests/` also contains `#[cfg(test)]` unit tests inside the modules themselves. Test counts and results are verified by running `cargo test`; the table below summarizes notable coverage per binary.
 
-| Test File | Tests | Coverage |
-| :--- | :---: | :--- |
-| `src/lib.rs` (unittests) | 55 | Bounded process execution and child process reaping, concurrent pipe draining, secret buffer zeroization, fail-closed persistent block restoration, observable forwarding cleanup with verification, baseline preservation, terminating error cmdlet handling, and robust NIC health telemetry (zero false-normal, monotonic decrease reset detection, missing counter invalidation, ambiguous matching) |
-| `test_assessment.rs` | 5 | CIDR normalization, ScopeManager strict authorization and exclusions, port string parsing, FaultProfile jitter/drop simulation, SARIF v2.1.0/JSON/Markdown report generation |
-| `test_avm_admin.rs` | 20 | AVM FRITZ!Box TR-064 SOAP admin, Digest auth, HostFilter WAN pause/resume, multi-target policies, and TLS certificate error rejection |
-| `test_convenience_commands.rs` | 11 | Fast multi-target parsing (comma & space separated), scope add all, scope reset/clear, unblock/devices/status aliases, and dynamic spoofer status synchronization |
-| `test_cli_confirmation.rs` | 10 | Operator mutation confirmation workflows, auto-confirm `--yes` flag, cancellation, and evidence validation |
-| `test_dhcp.rs` | 1 | DHCP Option 12 (Host Name) extraction from raw BOOTP packet bytes |
-| `test_diagnostics.rs` | 15 | Read-only diagnostic checks, evidence export schema, secret sanitization, offline evidence validation, and inventory normalization |
-| `test_fixes.rs` | 9 | BitRate overflow protection, mDNS question echo parsing, HTML title Unicode extraction, SOAP tag prefix handling, bounded scan ranges, LLMNR PTR parsing, PersistentState bidirectional direction serialization, environment diagnostics |
-| `test_gateway.rs` | 4 | SOAP XML tag extraction, missing tag handling, SSDP response header parsing, GatewayHostEntry construction |
-| `test_mikrotik_admin.rs` | 20 | MikroTik RouterOS v7 REST admin, HTTPS enforcement, autonomous recovery watchdog, multi-target policies, and atomic rollback |
-| `test_openwrt_admin.rs` | 21 | OpenWrt ubus JSON-RPC admin, session management, firewall4 NFT rules, autonomous recovery watchdog, and HTTP redirect rejection |
-| `test_persistence.rs` | 9 | Cross-process file locking contention, atomic write replacement, schema versioning, secret zeroization on disk, and audit history logging |
-| `test_policy_engine.rs` | 13 | Execution engine state transitions, gateway/controller lockout protection, conflict preflight detection, and Unicode-safe diagnostic redaction |
-| `test_policy_views.rs` | 7 | Policy table formatting, lifecycle state transitions, detailed policy inspection, and failure sanitization |
-| `test_protocol_integration.rs` | 17 | Local loopback router emulation, HTTP/REST/SOAP/SSH protocol flows, operation-aware retry isolation, and uncertain outcome handling |
-| `test_provider_contracts.rs` | 6 | Provider contract compliance, normalized capabilities, read-only guarantees, and structured diagnostic export |
-| `test_reliability.rs` | 9 | DPAPI credential protection, memory hygiene, multi-instance file lock synchronization, and corrupted state recovery |
-| `test_router_admin.rs` | 12 | Router administration baseline, mock provider auth, timeout simulation, scope exclusion enforcement, and clean disconnect |
-| `test_safe_networking.rs` | 12 | Hermetic scanner test seams (0 ARP probes), safe scoped IP forwarding lifecycle, structured forwarding cleanup reporting and retryability, fail-closed persistent restoration on forwarding failure, subnet network and directed-broadcast rejection, RFC 3021 /31 and /32 preservation, LinkSpeed parsing, NIC health metrics, fail-closed forwarding aborts, and standalone hermetic CLI dispatch |
-| `test_smb.rs` | 2 | SMB2 NTLMSSP Type 2 challenge AV_PAIR parsing (MsvAvDnsComputerName / MsvAvNbComputerName) and odd-trailing-byte robustness |
-| `test_ssh_admin.rs` | 17 | OpenWrt SSH provider, key auth, command injection prevention, non-root user rejection, and autonomous watchdog lifecycle |
-| `test_target_resolution.rs` | 13 | Target resolution by ID, by IP, mixed lists, `all` keyword, deduplication, unknown ID/IP errors, ambiguous records, non-destructive upsert, fresh rescan pruning with blocked device preservation, PersistentState roundtrip |
-| `test_tls.rs` | 2 | X.509 certificate Common Name extraction via ASN.1 OID `2.5.4.3` and BMPString odd-trailing-byte robustness |
-| `test_unifi_admin.rs` | 19 | Ubiquiti UniFi Controller HTTPS REST admin, session cookie auth, Traffic Rules / Firewall Rules, site discovery, and cleanup |
-| `test_unified_admin.rs` | 11 | Unified RouterRegistry provider dispatch, no silent fallback to ARP spoofing, lockout prevention, and preflight validation |
-| `test_verification.rs` | 7 | Blackhole MAC properties (unicast, locally administered), TokenBucket rate shaping/refill, ScopeManager strict mode, RFC 3021 /31 and /32 subnet clamping |
-| `unit_tests.rs` | 8 | MAC formatting/parsing, OUI vendor lookup, BitRate unit parsing, TokenBucket rate-limiting, Layer 2 ARP reply frame crafting, 802.11 Deauth frame generation, EAPOL frame detection |
-| `test_batched_readiness.rs` | 6 | Centralized target admission contract (mandatory controller/gateway exclusions, concrete boundary enforcement), untrusted saved scope sanitization, fail-closed without packet injection driver, multi-target atomic rollback, and read-only router-lab mode |
-| `test_router_lab_isolation.rs` | 16 | Strict router-lab allowlist enforcement, default-deny rejection of destructive/mutating commands, privilege decoupling (standard user support), clean EOF shutdown, fake/mock provider safety, and source counter proof of 0 side effects |
-| `test_router_lab_zero_probe.rs` | 10 | Zero-probe router-lab startup, passive local OS route/IP/adapter resolution, unresolved gateway MAC handling, zero SendARP/ICMP pings, enforcement-driver loading bypass, and clean shutdown |
-| `test_api_server.rs` | 7 | REST API & WebSocket auth, origin validation, body limits, route security |
-| `test_divert_filter.rs` | 2 | WinDivert BPF target scoping and dynamic rule filter compilation |
-| `test_router_credentials.rs` | 3 | DPAPI encryption/decryption roundtrip, file system isolation, atomic writes |
-| **Total** | **400+** | **100% Passing automated test suite on Windows 11 MSVC and Rust 1.88.0 MSRV** |
+| Test Binary | Notable Coverage |
+| :--- | :--- |
+| In-module `#[cfg(test)]` tests (`core/scope.rs`, `core/admission.rs`, `core/restoration.rs`, `monitor/nic.rs`, `platform/windows.rs`, `probes/ports.rs`, `probes/tls_audit.rs`, `gateway/admin/curl_util.rs`) | Bounded process execution and child process reaping, concurrent pipe draining, secret buffer zeroization, fail-closed persistent block restoration, observable forwarding cleanup with verification, baseline preservation, terminating error cmdlet handling, and robust NIC health telemetry |
+| `test_api_server.rs` | REST API & WebSocket auth, origin validation, body limits, route security |
+| `test_assessment.rs` | CIDR normalization, ScopeManager strict authorization and exclusions, port string parsing, FaultProfile jitter/drop simulation, SARIF v2.1.0/JSON/Markdown report generation |
+| `test_avm_admin.rs` | AVM FRITZ!Box TR-064 SOAP admin, Digest auth, HostFilter WAN pause/resume, multi-target policies, and TLS certificate error rejection |
+| `test_batched_readiness.rs` | Centralized target admission contract (mandatory controller/gateway exclusions, concrete boundary enforcement), untrusted saved scope sanitization, fail-closed without packet injection driver, multi-target atomic rollback, and read-only router-lab mode |
+| `test_cli_confirmation.rs` | Operator mutation confirmation workflows, auto-confirm `--yes` flag, cancellation, and evidence validation |
+| `test_convenience_commands.rs` | Fast multi-target parsing (comma & space separated), scope add all, scope reset/clear, unblock/devices/status aliases, and dynamic spoofer status synchronization |
+| `test_dhcp.rs` | DHCP Option 12 (Host Name) extraction from raw BOOTP packet bytes |
+| `test_diagnostics.rs` | Read-only diagnostic checks, evidence export schema, secret sanitization, offline evidence validation, and inventory normalization |
+| `test_divert_filter.rs` | WinDivert BPF target scoping and dynamic rule filter compilation |
+| `test_fixes.rs` | BitRate overflow protection, mDNS question echo parsing, HTML title Unicode extraction, SOAP tag prefix handling, bounded scan ranges, LLMNR PTR parsing, PersistentState bidirectional direction serialization, environment diagnostics |
+| `test_gateway.rs` | SOAP XML tag extraction, missing tag handling, SSDP response header parsing, GatewayHostEntry construction |
+| `test_mikrotik_admin.rs` | MikroTik RouterOS v7 REST admin, HTTPS enforcement, autonomous recovery watchdog, multi-target policies, and atomic rollback |
+| `test_openwrt_admin.rs` | OpenWrt ubus JSON-RPC admin, session management, firewall4 NFT rules, autonomous recovery watchdog, and HTTP redirect rejection |
+| `test_persistence.rs` | Cross-process file locking contention, atomic write replacement, schema versioning, secret zeroization on disk, and audit history logging |
+| `test_policy_engine.rs` | Execution engine state transitions, gateway/controller lockout protection, conflict preflight detection, and Unicode-safe diagnostic redaction |
+| `test_policy_views.rs` | Policy table formatting, lifecycle state transitions, detailed policy inspection, and failure sanitization |
+| `test_protocol_integration.rs` | Local loopback router emulation, HTTP/REST/SOAP/SSH protocol flows, operation-aware retry isolation, and uncertain outcome handling |
+| `test_provider_contracts.rs` | Provider contract compliance, normalized capabilities, read-only guarantees, and structured diagnostic export |
+| `test_reliability.rs` | DPAPI credential protection, memory hygiene, multi-instance file lock synchronization, and corrupted state recovery |
+| `test_router_admin.rs` | Router administration baseline, mock provider auth, timeout simulation, scope exclusion enforcement, and clean disconnect |
+| `test_router_credentials.rs` | DPAPI encryption/decryption roundtrip, file system isolation, atomic writes |
+| `test_router_lab_isolation.rs` | Strict router-lab allowlist enforcement, default-deny rejection of destructive/mutating commands, privilege decoupling (standard user support), clean EOF shutdown, fake/mock provider safety, and source counter proof of 0 side effects |
+| `test_router_lab_zero_probe.rs` | Zero-probe router-lab startup, passive local OS route/IP/adapter resolution, unresolved gateway MAC handling, zero SendARP/ICMP pings, enforcement-driver loading bypass, and clean shutdown |
+| `test_safe_networking.rs` | Hermetic scanner test seams (0 ARP probes), safe scoped IP forwarding lifecycle, structured forwarding cleanup reporting and retryability, fail-closed persistent restoration on forwarding failure, subnet network and directed-broadcast rejection, RFC 3021 /31 and /32 preservation, LinkSpeed parsing, NIC health metrics, fail-closed forwarding aborts, and standalone hermetic CLI dispatch |
+| `test_smb.rs` | SMB2 NTLMSSP Type 2 challenge AV_PAIR parsing (MsvAvDnsComputerName / MsvAvNbComputerName) and odd-trailing-byte robustness |
+| `test_ssh_admin.rs` | OpenWrt SSH provider, key auth, command injection prevention, non-root user rejection, and autonomous watchdog lifecycle |
+| `test_target_resolution.rs` | Target resolution by ID, by IP, mixed lists, `all` keyword, deduplication, unknown ID/IP errors, ambiguous records, non-destructive upsert, fresh rescan pruning with blocked device preservation, PersistentState roundtrip |
+| `test_tls.rs` | X.509 certificate Common Name extraction via ASN.1 OID `2.5.4.3` and BMPString odd-trailing-byte robustness |
+| `test_unifi_admin.rs` | Ubiquiti UniFi Controller HTTPS REST admin, session cookie auth, Traffic Rules / Firewall Rules, site discovery, and cleanup |
+| `test_unified_admin.rs` | Unified RouterRegistry provider dispatch, no silent fallback to ARP spoofing, lockout prevention, and preflight validation |
+| `test_verification.rs` | Blackhole MAC properties (unicast, locally administered), TokenBucket rate shaping/refill, ScopeManager strict mode, RFC 3021 /31 and /32 subnet clamping |
+| `unit_tests.rs` | MAC formatting/parsing, OUI vendor lookup, BitRate unit parsing, TokenBucket rate-limiting, Layer 2 ARP reply frame crafting, 802.11 Deauth frame generation, EAPOL frame detection |
 
 Run the full suite:
 ```powershell
