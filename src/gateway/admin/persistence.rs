@@ -696,18 +696,28 @@ impl PolicyStore {
 
     /// Marks matching historical policies as recovered when resumed under cross-process locking
     pub fn mark_scope_recovered(&self, scope: &PolicyScope) -> Result<(), String> {
+        self.mark_scope_recovered_with_ids(scope, &[])
+    }
+
+    /// Marks matching historical policies as recovered by scope or explicit provider-returned IDs
+    pub fn mark_scope_recovered_with_ids(
+        &self,
+        scope: &PolicyScope,
+        resumed_ids: &[String],
+    ) -> Result<(), String> {
         let _proc_lock = self.acquire_lock()?;
         self.sync_from_disk_if_present();
         let mut lock = self.state.write();
         for policy in &mut lock.historical_policies {
-            let matched = match (&policy.scope, scope) {
+            let scope_matched = match (&policy.scope, scope) {
                 (PolicyScope::NetworkWide, PolicyScope::NetworkWide) => true,
                 (PolicyScope::SpecificTargets(p_ips), PolicyScope::SpecificTargets(s_ips)) => {
                     p_ips.iter().any(|ip| s_ips.contains(ip))
                 }
                 _ => false,
             };
-            if matched {
+            let id_matched = resumed_ids.iter().any(|id| id == &policy.policy_id);
+            if scope_matched || id_matched {
                 policy.lifecycle_state = PolicyLifecycleState::Recovered;
                 policy.last_error = None;
             }

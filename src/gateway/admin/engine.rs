@@ -589,6 +589,22 @@ impl PolicyExecutionEngine {
                     .into(),
             );
         }
+        if let PolicyDuration::Temporary(_) = &req.duration {
+            if !caps.timed_policy_auto_recovery.is_operational() {
+                plan.uncertainties_and_risks.push(format!(
+                    "APPLICATION WILL BE REJECTED: provider '{}' does not support autonomous router-side timed recovery ({}).",
+                    desc.id, caps.timed_policy_auto_recovery
+                ));
+            }
+        }
+        if req.persistence == PolicyPersistence::RouterPersistent
+            && !caps.persistence_after_app_exit.is_operational()
+        {
+            plan.uncertainties_and_risks.push(format!(
+                "APPLICATION WILL BE REJECTED: provider '{}' does not support persistent policies surviving application exit ({}).",
+                desc.id, caps.persistence_after_app_exit
+            ));
+        }
 
         // Check for prior unresolved partial failures or unknown states from store
         for p in self.store.historical_policies() {
@@ -988,10 +1004,14 @@ impl PolicyExecutionEngine {
                     duration: PolicyDuration::Indefinite,
                     persistence: PolicyPersistence::VolatileSession,
                     autonomous_recovery_guaranteed: false,
-                    policy_id: ids.first().cloned(),
+                    policy_id: if ids.is_empty() {
+                        None
+                    } else {
+                        Some(ids.join(", "))
+                    },
                     error: None,
                 };
-                let res1 = self.store.mark_scope_recovered(scope);
+                let res1 = self.store.mark_scope_recovered_with_ids(scope, &ids);
                 self.record_persistence_result(res1);
                 let res2 = self.store.append_record(&record);
                 self.record_persistence_result(res2);
