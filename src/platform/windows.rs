@@ -196,13 +196,21 @@ pub fn check_environment() -> EnvironmentStatus {
         }
     }
 
-    // Check for WinDivert64.sys strictly alongside exe (never in untrusted CWD)
+    // Check for WinDivert64.sys / WinDivert32.sys alongside exe or in System32 / System32\drivers (never untrusted CWD)
     let mut sys_found = false;
     if let Ok(exe_path) = std::env::current_exe() {
         if let Some(parent) = exe_path.parent() {
-            sys_found =
-                parent.join("WinDivert64.sys").exists() || parent.join("WinDivert32.sys").exists();
+            sys_found = parent.join("WinDivert64.sys").is_file()
+                || parent.join("WinDivert32.sys").is_file();
         }
+    }
+    if !sys_found {
+        let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let sys32 = std::path::PathBuf::from(sysroot).join("System32");
+        sys_found = sys32.join("WinDivert64.sys").is_file()
+            || sys32.join("drivers").join("WinDivert64.sys").is_file()
+            || sys32.join("WinDivert32.sys").is_file()
+            || sys32.join("drivers").join("WinDivert32.sys").is_file();
     }
 
     let (windivert_available, windivert_details) = if divert_dll_found && sys_found {

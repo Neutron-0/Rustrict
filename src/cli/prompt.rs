@@ -1191,7 +1191,19 @@ impl RustrictCli {
             return;
         }
 
-        let rate = match BitRate::from_str_custom(args[1]) {
+        let positional: Vec<&str> = args
+            .iter()
+            .filter(|&&a| !a.starts_with('-'))
+            .cloned()
+            .collect();
+        if positional.len() < 2 {
+            println!("Usage: limit <id|ip|all> <rate> [--upload] [--download]");
+            return;
+        }
+        let target_arg = positional[0];
+        let rate_arg = positional[1];
+
+        let rate = match BitRate::from_str_custom(rate_arg) {
             Ok(r) => r,
             Err(e) => {
                 println!("{} Error parsing rate: {}", "[ERR]".red().bold(), e);
@@ -1215,9 +1227,9 @@ impl RustrictCli {
             return;
         }
 
-        let is_all_selection = args[0].eq_ignore_ascii_case("all");
-        self.ensure_targets_discovered(args[0]);
-        let ids = match self.resolve_targets(args[0]) {
+        let is_all_selection = target_arg.eq_ignore_ascii_case("all");
+        self.ensure_targets_discovered(target_arg);
+        let ids = match self.resolve_targets(target_arg) {
             Ok(ids) => ids,
             Err(e) => {
                 println!("{} {}", "[ERR]".red().bold(), e);
@@ -1418,7 +1430,7 @@ impl RustrictCli {
 
         let target_tokens: Vec<&str> = args
             .iter()
-            .filter(|&&a| !a.starts_with("--"))
+            .filter(|&&a| !a.starts_with('-'))
             .cloned()
             .collect();
         if target_tokens.is_empty() {
@@ -1637,7 +1649,7 @@ impl RustrictCli {
 
         let target_tokens: Vec<&str> = args
             .iter()
-            .filter(|&&a| !a.starts_with("--"))
+            .filter(|&&a| !a.starts_with('-'))
             .cloned()
             .collect();
         if target_tokens.is_empty() {
