@@ -159,6 +159,8 @@ pub struct Host {
     pub online: bool,
     pub spoofed: bool,
     pub watched: bool,
+    #[serde(default)]
+    pub inspected: bool,
     pub persistent_block: bool,
 }
 
@@ -180,6 +182,7 @@ impl Host {
             online: true,
             spoofed: false,
             watched: false,
+            inspected: false,
             persistent_block: false,
         }
     }
@@ -203,6 +206,7 @@ impl Host {
             online: true,
             spoofed: false,
             watched: false,
+            inspected: false,
             persistent_block: false,
         }
     }

@@ -357,6 +357,11 @@ impl RustrictCli {
         self.sync_server_state();
     }
 
+    /// Attaches the shared unified correlation engine to the gateway packet limiter.
+    pub fn attach_correlation_engine(&self, engine: Arc<crate::server::CorrelationEngine>) {
+        self.limiter.attach_correlation_engine(engine);
+    }
+
     /// Registers or updates a host in the CLI inventory and syncs the server bridge.
     pub fn register_host(&mut self, host: Host) {
         if let Some(existing) = self.hosts.iter_mut().find(|h| h.ip == host.ip) {
@@ -823,6 +828,7 @@ impl RustrictCli {
             "free" | "unblock" | "unlimit" | "release" => Err("Command 'free/unblock' is blocked in router-lab mode: local target modification is prohibited.".to_string()),
             "block" => Err("Command 'block' is blocked in router-lab mode: local network enforcement is disabled.".to_string()),
             "limit" => Err("Command 'limit' is blocked in router-lab mode: local traffic limiting is disabled.".to_string()),
+            "inspect" | "uninspect" => Err("Command 'inspect/uninspect' is blocked in router-lab mode: local gateway inspection is disabled.".to_string()),
             "simulate" => Err("Command 'simulate' is blocked in router-lab mode: network simulation is disabled.".to_string()),
             "export" => Err("Top-level 'export' is disabled in router-lab mode. Use 'router export-evidence' for read-only router evidence export.".to_string()),
             other => Err(format!(
@@ -856,6 +862,8 @@ impl RustrictCli {
             "simulate" => self.handle_simulate(&args[1..]),
             "export" => self.handle_export(&args[1..]),
             "limit" => self.handle_limit(&args[1..]),
+            "inspect" => self.handle_inspect(&args[1..]),
+            "uninspect" => self.handle_uninspect(&args[1..]),
             "block" => self.handle_block(&args[1..]),
             "free" | "unblock" | "unlimit" | "release" => self.handle_free(&args[1..]),
             "status" => self.handle_status(),
@@ -1320,7 +1328,7 @@ impl RustrictCli {
         for host in &mut target_hosts {
             host.status = HostStatus::Limited(rate, dir);
         }
-        let mut activated = Vec::new();
+        let mut activated: Vec<crate::types::Host> = Vec::new();
         let mut failures = Vec::new();
         for host in &target_hosts {
             match self.spoofer.add(host.clone()) {
@@ -1533,7 +1541,7 @@ impl RustrictCli {
         for host in &mut target_hosts {
             host.status = HostStatus::Blocked(dir);
         }
-        let mut activated = Vec::new();
+        let mut activated: Vec<crate::types::Host> = Vec::new();
         let mut failures = Vec::new();
         for host in &target_hosts {
             match self.spoofer.add(host.clone()) {
@@ -1681,7 +1689,11 @@ impl RustrictCli {
                     );
                 }
                 self.limiter.unlimit(&host.ip);
-                freed_ips.push(host.ip);
+                if !host.inspected {
+                    freed_ips.push(host.ip);
+                } else {
+                    self.spoofer.update_status(&host.ip, HostStatus::Free);
+                }
                 if free_count <= 10 {
                     println!("{} Freed {}", "OK".green().bold(), host.ip);
                 }
@@ -1695,6 +1707,209 @@ impl RustrictCli {
                 free_count.to_string().cyan().bold()
             );
         }
+    }
+
+    /// Enrolls explicitly authorized managed devices for gateway packet inspection
+    /// without applying any bandwidth limit or traffic block.
+    pub fn handle_inspect(&mut self, args: &[&str]) {
+        if self.is_router_lab {
+            println!(
+                "{} Local gateway inspection is disabled in router-lab mode.",
+                "[ERR]".red().bold()
+            );
+            return;
+        }
+        if args.is_empty() {
+            println!("Usage: inspect <id|ip|all>");
+            return;
+        }
+
+        let target_tokens: Vec<&str> = args
+            .iter()
+            .filter(|&&a| !a.starts_with('-'))
+            .cloned()
+            .collect();
+        if target_tokens.is_empty() {
+            println!("Usage: inspect <id|ip|all>");
+            return;
+        }
+
+        let combined_target = target_tokens.join(",");
+        let is_all_selection = combined_target.trim().eq_ignore_ascii_case("all");
+        self.ensure_targets_discovered(&combined_target);
+        let ids = match self.resolve_targets(&combined_target) {
+            Ok(ids) => ids,
+            Err(e) => {
+                println!("{} {}", "[ERR]".red().bold(), e);
+                return;
+            }
+        };
+
+        let validator = self.admission_validator();
+        let mut target_hosts = Vec::new();
+        for id in &ids {
+            if let Some(host) = self.hosts.iter().find(|h| h.id == *id) {
+                if let Err(reason) = validator.validate_target(
+                    &host.ip,
+                    Some(&host.mac),
+                    AdmissionOperation::LocalEnforcement,
+                ) {
+                    if is_all_selection {
+                        continue;
+                    }
+                    println!(
+                        "{} Target {} rejected by scope guard: {}",
+                        "[ERR]".red().bold(),
+                        host.ip,
+                        reason
+                    );
+                    continue;
+                }
+                if host.mac == self.iface.gateway_mac
+                    || host.mac.is_zero()
+                    || host.mac.is_broadcast()
+                    || (host.mac.0[0] & 1 != 0)
+                {
+                    if is_all_selection {
+                        continue;
+                    }
+                    println!(
+                        "{} Cannot inspect {}: Incompatible MAC address {}",
+                        "[WARN]".yellow().bold(),
+                        host.ip,
+                        host.mac
+                    );
+                    continue;
+                }
+                target_hosts.push(host.clone());
+            }
+        }
+
+        if target_hosts.is_empty() {
+            println!(
+                "{} No valid in-scope target hosts to inspect.",
+                "[WARN]".yellow().bold()
+            );
+            return;
+        }
+
+        if let Err(e) = crate::platform::ensure_scoped_forwarding_enabled(&self.iface.name) {
+            println!(
+                "{} Aborting inspect: Failed to enable scoped IP forwarding on {}: {}",
+                "[ERR]".red().bold(),
+                self.iface.name,
+                e
+            );
+            return;
+        }
+
+        let mut activated: Vec<crate::types::Host> = Vec::new();
+        for host in &target_hosts {
+            match self.spoofer.add(host.clone()) {
+                Ok(()) => {
+                    if let Err(e) = self.limiter.inspect(host.ip) {
+                        if host.status == HostStatus::Free {
+                            self.spoofer.remove(&host.ip);
+                        }
+                        println!(
+                            "{} Inspect failed on {}: {}",
+                            "[ERR]".red().bold(),
+                            host.ip,
+                            e
+                        );
+                        if !is_all_selection {
+                            for act in &activated {
+                                self.limiter.uninspect(&act.ip);
+                                if act.status == HostStatus::Free {
+                                    self.spoofer.remove(&act.ip);
+                                }
+                            }
+                            return;
+                        }
+                    } else {
+                        activated.push(host.clone());
+                    }
+                }
+                Err(err) => {
+                    println!(
+                        "{} Inspect failed on {}: {}",
+                        "[ERR]".red().bold(),
+                        host.ip,
+                        err
+                    );
+                    if !is_all_selection {
+                        for act in &activated {
+                            self.limiter.uninspect(&act.ip);
+                            if act.status == HostStatus::Free {
+                                self.spoofer.remove(&act.ip);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
+        }
+
+        for host in activated {
+            if let Some(h) = self.hosts.iter_mut().find(|h| h.id == host.id) {
+                h.inspected = true;
+                h.watched = true;
+            }
+            println!(
+                "{} Enrolling {} in gateway inspection (status: {})",
+                "OK".green().bold(),
+                host.ip,
+                host.status.pretty()
+            );
+        }
+    }
+
+    /// Removes managed devices from gateway inspection without clearing bandwidth/block policies.
+    pub fn handle_uninspect(&mut self, args: &[&str]) {
+        if self.is_router_lab {
+            println!(
+                "{} Local gateway inspection is disabled in router-lab mode.",
+                "[ERR]".red().bold()
+            );
+            return;
+        }
+        if args.is_empty() {
+            println!("Usage: uninspect <id|ip|all>");
+            return;
+        }
+
+        let target_tokens: Vec<&str> = args
+            .iter()
+            .filter(|&&a| !a.starts_with('-'))
+            .cloned()
+            .collect();
+        if target_tokens.is_empty() {
+            println!("Usage: uninspect <id|ip|all>");
+            return;
+        }
+        let combined_target = target_tokens.join(",");
+        self.ensure_targets_discovered(&combined_target);
+        let ids = match self.resolve_targets(&combined_target) {
+            Ok(ids) => ids,
+            Err(e) => {
+                println!("{} {}", "[ERR]".red().bold(), e);
+                return;
+            }
+        };
+
+        let mut removed_spoof_ips = Vec::new();
+        for id in &ids {
+            if let Some(host) = self.hosts.iter_mut().find(|h| h.id == *id) {
+                host.inspected = false;
+                host.watched = false;
+                self.limiter.uninspect(&host.ip);
+                if host.status == HostStatus::Free {
+                    removed_spoof_ips.push(host.ip);
+                }
+                println!("{} Stopped inspecting {}", "OK".green().bold(), host.ip);
+            }
+        }
+        self.spoofer.remove_targets(&removed_spoof_ips);
     }
 
     pub fn handle_add(&mut self, args: &[&str]) {
@@ -2620,7 +2835,7 @@ impl RustrictCli {
         }
 
         // 5. Atomic multi-target activation with transactional rollback
-        let mut activated = Vec::new();
+        let mut activated: Vec<crate::types::Host> = Vec::new();
         let mut failure = None;
         for host in &target_hosts {
             match self.spoofer.add(host.clone()) {

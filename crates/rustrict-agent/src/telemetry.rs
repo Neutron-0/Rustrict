@@ -1,4 +1,7 @@
+use crate::dns_etw::{DnsEtwMonitor, DnsEtwObservation};
+use crate::process_sockets::{collect_socket_snapshot, SocketAttribution};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 /// System telemetry and operational metrics collected by the authorized endpoint agent.
@@ -13,12 +16,37 @@ pub struct AgentTelemetry {
     pub uptime_secs: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtendedAgentTelemetry {
+    pub device_id: String,
+    pub hostname: String,
+    pub os_version: String,
+    pub cpu_usage_pct: f32,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub uptime_secs: u64,
+    pub device_ips: Vec<String>,
+    pub sockets: Vec<SocketAttribution>,
+    pub dns_events: Vec<DnsEtwObservation>,
+    pub active_apps: Vec<String>,
+    pub attribution_warnings: Vec<String>,
+    pub app_activity_enabled: bool,
+}
+
 /// Enrollment and controller connection parameters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentConfig {
     pub controller_url: String,
     pub enrollment_token: String,
     pub heartbeat_interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub collect_app_activity: bool,
+    #[serde(default)]
+    pub explicit_device_id: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Default, Clone, Copy)]
@@ -152,7 +180,11 @@ impl TelemetryCollector {
         let hostname = std::env::var("COMPUTERNAME")
             .or_else(|_| std::env::var("HOSTNAME"))
             .unwrap_or_else(|_| "managed-node".into());
-        let device_id = get_or_create_stable_device_id();
+        let device_id = config
+            .explicit_device_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(get_or_create_stable_device_id);
 
         #[allow(unused_mut)]
         let mut initial_cpu = CpuSample::default();
@@ -220,12 +252,114 @@ impl TelemetryCollector {
         }
     }
 
+    /// Collects extended OS + process-to-socket + optional DNS ETW telemetry.
+    /// Never collects form inputs, clipboard, cookies, or authentication tokens.
+    pub fn collect_extended_metrics(
+        &self,
+        etw_monitor: Option<&DnsEtwMonitor>,
+    ) -> ExtendedAgentTelemetry {
+        let base = self.collect_metrics();
+        let (device_ips, sockets, mut warnings) = if self.config.collect_app_activity {
+            let snap = collect_socket_snapshot();
+            (snap.device_ips, snap.sockets, snap.warnings)
+        } else {
+            (
+                Vec::new(),
+                Vec::new(),
+                vec!["Application activity telemetry disabled by configuration".into()],
+            )
+        };
+
+        let mut dns_events = Vec::new();
+        if self.config.collect_app_activity {
+            if let Some(etw) = etw_monitor {
+                let (st, msg) = etw.status();
+                if st != crate::dns_etw::DnsEtwStatus::Active {
+                    warnings.push(format!("DNS ETW ({:?}): {}", st, msg));
+                }
+                let pid_names: std::collections::HashMap<u32, String> = sockets
+                    .iter()
+                    .filter_map(|s| s.process_name.as_ref().map(|n| (s.pid, n.clone())))
+                    .collect();
+                for mut ev in etw.drain_events() {
+                    if let Some(pid) = ev.process_id {
+                        ev.process_name = pid_names.get(&pid).cloned();
+                    }
+                    dns_events.push(ev);
+                }
+            }
+        }
+
+        let mut apps = BTreeSet::new();
+        for s in &sockets {
+            if let Some(ref name) = s.process_name {
+                apps.insert(name.clone());
+            }
+        }
+
+        ExtendedAgentTelemetry {
+            device_id: base.device_id,
+            hostname: base.hostname,
+            os_version: base.os_version,
+            cpu_usage_pct: base.cpu_usage_pct,
+            memory_used_bytes: base.memory_used_bytes,
+            memory_total_bytes: base.memory_total_bytes,
+            uptime_secs: base.uptime_secs,
+            device_ips,
+            sockets,
+            dns_events,
+            active_apps: apps.into_iter().collect(),
+            attribution_warnings: warnings,
+            app_activity_enabled: self.config.collect_app_activity,
+        }
+    }
+
     /// Formats an authenticated heartbeat payload for transmission to the Rustrict controller.
     pub fn format_heartbeat_payload(
         &self,
         telemetry: &AgentTelemetry,
     ) -> Result<String, serde_json::Error> {
         serde_json::to_string_pretty(telemetry)
+    }
+
+    /// Transmits extended process/socket/DNS telemetry to the Rustrict controller endpoint.
+    pub async fn send_extended_heartbeat(
+        &self,
+        client: &reqwest::Client,
+        etw_monitor: Option<&DnsEtwMonitor>,
+    ) -> Result<(), String> {
+        if !self.config.controller_url.starts_with("http://127.0.0.1")
+            && !self.config.controller_url.starts_with("http://localhost")
+            && !self.config.controller_url.starts_with("https://")
+        {
+            return Err(
+                "Insecure controller URL: HTTPS transport is required outside loopback".into(),
+            );
+        }
+
+        let metrics = self.collect_extended_metrics(etw_monitor);
+        let payload = serde_json::to_string(&metrics).map_err(|e| e.to_string())?;
+        let res = client
+            .post(&self.config.controller_url)
+            .header("Content-Type", "application/json")
+            .header("X-Rustrict-Device-Id", &metrics.device_id)
+            .header(
+                "Authorization",
+                format!("Bearer {}", self.config.enrollment_token),
+            )
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if res.status().is_success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Controller rejected telemetry: HTTP {}",
+                res.status()
+            ))
+        }
     }
 
     /// Transmits current system health metrics to the Rustrict controller endpoint.

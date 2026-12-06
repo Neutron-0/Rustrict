@@ -277,12 +277,12 @@ fn main() {
             "[SERVER AUTH]".bright_cyan().bold(),
             token.bright_yellow().bold()
         );
-        let app_state = std::sync::Arc::new(rustrict::server::AppState {
+        let app_state = std::sync::Arc::new(rustrict::server::AppState::new(
             event_bus,
-            hosts: hosts_state,
-            auth_token: Some(token),
-            router_engine: Some(standalone_engine),
-        });
+            hosts_state,
+            Some(token),
+            Some(standalone_engine),
+        ));
         rt.block_on(async {
             if let Err(e) = rustrict::server::run_server(port, app_state).await {
                 eprintln!("{} Server failure: {}", "[ERR]".bright_red().bold(), e);
@@ -517,13 +517,14 @@ fn main() {
             token.bright_yellow().bold()
         );
 
-        let app_state = std::sync::Arc::new(rustrict::server::AppState {
-            event_bus: event_bus.clone(),
-            hosts: hosts_state.clone(),
-            auth_token: Some(token),
-            router_engine: Some(app.policy_engine().clone()),
-        });
+        let app_state = std::sync::Arc::new(rustrict::server::AppState::new(
+            event_bus.clone(),
+            hosts_state.clone(),
+            Some(token),
+            Some(app.policy_engine().clone()),
+        ));
         let _guard = rt.enter();
+        app.attach_correlation_engine(app_state.correlation.clone());
         rustrict::server::spawn_server_background(port, app_state);
         app.attach_server_bridge(hosts_state, event_bus);
         Some(rt)

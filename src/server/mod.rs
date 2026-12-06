@@ -1,9 +1,16 @@
+pub mod correlation;
+pub mod device_registry;
 pub mod event_bus;
 pub mod routes;
 pub mod ws;
 
+pub use correlation::{
+    ConnectionTupleKey, CorrelatedFlowState, CorrelationConfig, CorrelationEngine,
+    CorrelationSnapshot,
+};
+pub use device_registry::{DeviceRegistry, EnrolledDeviceView};
 pub use event_bus::{EngineEvent, EventBus};
-pub use routes::{create_app, AppState, StatusResponse};
+pub use routes::{create_app, AppState, LabManager, StatusResponse};
 
 use std::sync::Arc;
 

@@ -1,0 +1,15 @@
+[package]
+name = "rustrict-session-lab"
+version = "0.1.0"
+edition = "2021"
+authors = ["Neutron-0"]
+description = "Isolated synthetic Session Security Research Lab for Rustrict"
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "macros", "net", "time"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+getrandom = "0.2"
+parking_lot = "0.12"
+reqwest = { version = "0.12", features = ["json"] }

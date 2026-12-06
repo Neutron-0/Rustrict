@@ -18,12 +18,7 @@ fn sample_host() -> Host {
 async fn test_rest_status_endpoint_public() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![sample_host()]));
-    let state = Arc::new(AppState {
-        event_bus: bus,
-        hosts,
-        auth_token: Some("secret123".into()),
-        router_engine: None,
-    });
+    let state = Arc::new(AppState::new(bus, hosts, Some("secret123".into()), None));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -42,12 +37,7 @@ async fn test_rest_status_endpoint_public() {
 async fn test_rest_hosts_endpoint_requires_auth() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![sample_host()]));
-    let state = Arc::new(AppState {
-        event_bus: bus,
-        hosts,
-        auth_token: Some("secret123".into()),
-        router_engine: None,
-    });
+    let state = Arc::new(AppState::new(bus, hosts, Some("secret123".into()), None));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -78,12 +68,7 @@ async fn test_agent_telemetry_post_endpoint() {
     let bus = EventBus::new(10);
     let mut rx = bus.subscribe();
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState {
-        event_bus: bus,
-        hosts,
-        auth_token: None,
-        router_engine: None,
-    });
+    let state = Arc::new(AppState::new(bus, hosts, None, None));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -127,12 +112,7 @@ async fn test_agent_telemetry_post_endpoint() {
 async fn test_agent_telemetry_requires_auth_when_configured() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState {
-        event_bus: bus,
-        hosts,
-        auth_token: Some("agent-secret".into()),
-        router_engine: None,
-    });
+    let state = Arc::new(AppState::new(bus, hosts, Some("agent-secret".into()), None));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -141,16 +121,42 @@ async fn test_agent_telemetry_requires_auth_when_configured() {
         axum::serve(listener, app).await.unwrap();
     });
 
-    let url = format!("http://{}/api/agent/telemetry", addr);
+    let base = format!("http://{}", addr);
+    let url = format!("{}/api/agent/telemetry", base);
     let client = reqwest::Client::new();
     let payload = serde_json::json!({"device_id": "node-1"});
 
     let unauth = client.post(&url).json(&payload).send().await.unwrap();
     assert_eq!(unauth.status(), 401);
 
-    let auth = client
+    // Shared server auth_token must NOT be silently trusted for agent telemetry without enrollment
+    let shared_rejected = client
         .post(&url)
         .bearer_auth("agent-secret")
+        .json(&payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(shared_rejected.status(), 401);
+
+    // Enroll per-device credential via operator endpoint
+    let enroll_resp: serde_json::Value = client
+        .post(format!("{}/api/devices/enroll", base))
+        .bearer_auth("agent-secret")
+        .json(&serde_json::json!({"device_id": "node-1", "display_name": "Lab Laptop"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(enroll_resp["ok"], true);
+    let device_token = enroll_resp["device_token"].as_str().unwrap().to_string();
+
+    let auth = client
+        .post(&url)
+        .header("X-Rustrict-Device-Id", "node-1")
+        .bearer_auth(&device_token)
         .json(&payload)
         .send()
         .await
@@ -168,12 +174,7 @@ async fn test_router_rest_endpoints_return_real_engine_state() {
 
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState {
-        event_bus: bus,
-        hosts,
-        auth_token: None,
-        router_engine: Some(engine),
-    });
+    let state = Arc::new(AppState::new(bus, hosts, None, Some(engine)));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -208,12 +209,7 @@ async fn test_router_rest_endpoints_return_real_engine_state() {
 async fn test_api_body_limit_enforced() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState {
-        event_bus: bus,
-        hosts,
-        auth_token: None,
-        router_engine: None,
-    });
+    let state = Arc::new(AppState::new(bus, hosts, None, None));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -241,12 +237,12 @@ async fn test_api_body_limit_enforced() {
 async fn test_ws_origin_and_auth_validation() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState {
-        event_bus: bus,
+    let state = Arc::new(AppState::new(
+        bus,
         hosts,
-        auth_token: Some("ws-secret-key".into()),
-        router_engine: None,
-    });
+        Some("ws-secret-key".into()),
+        None,
+    ));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

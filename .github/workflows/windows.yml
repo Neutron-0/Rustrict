@@ -19,21 +19,22 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Set up stable Rust
-        uses: dtolnay/rust-toolchain@a54c7fe9363c9033d277e4136bf83d0046d8877b # stable
+        uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be954172b8c0abdb09c45846 # v2.7.7
+        uses: Swatinem/rust-cache@v2
 
       - name: Verify Code Formatting
-        run: cargo fmt --check
+        run: cargo fmt --all --check
 
       - name: Check All Targets
-        run: cargo check --all-targets
+        run: cargo check --workspace --all-targets
 
       - name: Run Clippy Linter
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run Security Audit
         run: |
@@ -48,13 +49,15 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Set up stable Rust
-        uses: dtolnay/rust-toolchain@a54c7fe9363c9033d277e4136bf83d0046d8877b # stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be954172b8c0abdb09c45846 # v2.7.7
+        uses: Swatinem/rust-cache@v2
 
       - name: Run Test Suite
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets
 
   msrv:
     name: MSRV Compatibility (1.88.0)
@@ -64,15 +67,15 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Set up Rust 1.88.0 (MSRV)
-        uses: dtolnay/rust-toolchain@a54c7fe9363c9033d277e4136bf83d0046d8877b # 1.88.0
+        uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.88.0
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be954172b8c0abdb09c45846 # v2.7.7
+        uses: Swatinem/rust-cache@v2
 
       - name: Check All Targets on MSRV
-        run: cargo check --all-targets
+        run: cargo check --workspace --all-targets
 
       - name: Run Test Suite on MSRV
-        run: cargo test --all-targets
+        run: cargo test --workspace --all-targets

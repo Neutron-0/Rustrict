@@ -1,18 +1,52 @@
 use axum::{
-    extract::State,
+    extract::{Path, State},
     http::StatusCode,
     response::Json,
-    routing::{get, post},
+    routing::{delete, get, post},
     Router,
 };
-use serde::Serialize;
+use parking_lot::RwLock;
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 
 use crate::gateway::admin::PolicyExecutionEngine;
-use crate::server::event_bus::EventBus;
+use crate::monitor::ConfidenceLevel;
+use crate::server::correlation::{CorrelationEngine, CorrelationSnapshot};
+use crate::server::device_registry::DeviceRegistry;
+use crate::server::event_bus::{
+    AgentProcessTelemetryPayload, EndpointDnsRecord, EndpointSocketRecord, EngineEvent, EventBus,
+    LabSecurityFindingPayload, ObservationStatus, TelemetryEnvelope,
+};
 use crate::server::ws::ws_handler;
 use crate::types::Host;
+use rustrict_session_lab::{run_lab_simulation, LabProfile, LabRunReport};
+
+#[derive(Default)]
+pub struct LabManager {
+    pub active: RwLock<bool>,
+    pub runs: RwLock<VecDeque<LabRunReport>>,
+}
+
+impl LabManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_run(&self, report: LabRunReport) {
+        let mut runs = self.runs.write();
+        if runs.len() >= 20 {
+            runs.pop_front();
+        }
+        runs.push_back(report);
+        *self.active.write() = true;
+    }
+
+    pub fn stop(&self) {
+        *self.active.write() = false;
+    }
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -20,6 +54,32 @@ pub struct AppState {
     pub hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
     pub auth_token: Option<String>,
     pub router_engine: Option<Arc<PolicyExecutionEngine>>,
+    pub device_registry: Arc<DeviceRegistry>,
+    pub correlation: Arc<CorrelationEngine>,
+    pub lab_manager: Arc<LabManager>,
+}
+
+impl AppState {
+    pub fn new(
+        event_bus: EventBus,
+        hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
+        auth_token: Option<String>,
+        router_engine: Option<Arc<PolicyExecutionEngine>>,
+    ) -> Self {
+        let correlation = Arc::new(CorrelationEngine::new(
+            Default::default(),
+            Some(event_bus.clone()),
+        ));
+        Self {
+            event_bus,
+            hosts,
+            auth_token,
+            router_engine,
+            device_registry: Arc::new(DeviceRegistry::default()),
+            correlation,
+            lab_manager: Arc::new(LabManager::new()),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -153,6 +213,16 @@ pub struct AgentTelemetryPayload {
     pub memory_total_bytes: u64,
     #[serde(default)]
     pub uptime_secs: u64,
+    #[serde(default)]
+    pub device_ips: Vec<String>,
+    #[serde(default)]
+    pub sockets: Vec<EndpointSocketRecord>,
+    #[serde(default)]
+    pub dns_events: Vec<EndpointDnsRecord>,
+    #[serde(default)]
+    pub active_apps: Vec<String>,
+    #[serde(default)]
+    pub attribution_warnings: Vec<String>,
 }
 
 pub async fn post_agent_telemetry(
@@ -160,25 +230,259 @@ pub async fn post_agent_telemetry(
     headers: axum::http::HeaderMap,
     Json(payload): Json<AgentTelemetryPayload>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
     verify_mutation_origin(&headers)?;
-    if payload.device_id.len() > 64 || payload.hostname.len() > 128 || payload.os_version.len() > 64
+    if payload.device_id.is_empty()
+        || payload.device_id.len() > 128
+        || payload.hostname.len() > 128
+        || payload.os_version.len() > 64
     {
         return Err(StatusCode::BAD_REQUEST);
     }
     if payload.cpu_usage_pct < 0.0 || payload.cpu_usage_pct > 100.0 {
         return Err(StatusCode::BAD_REQUEST);
     }
+
+    let bearer = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(extract_bearer_token);
+    let header_device_id = headers
+        .get("x-rustrict-device-id")
+        .and_then(|h| h.to_str().ok())
+        .map(|s| s.trim());
+
+    let authenticated = match (header_device_id, bearer) {
+        (Some(dev_id), Some(tok)) => {
+            dev_id == payload.device_id && state.device_registry.authenticate(dev_id, tok)
+        }
+        (None, Some(tok)) => {
+            // Only allow legacy shared token fallback if explicitly opted in by env var.
+            let allow_legacy = std::env::var("RUSTRICT_ALLOW_LEGACY_SHARED_TOKEN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false);
+            if allow_legacy {
+                state
+                    .auth_token
+                    .as_deref()
+                    .map(|expected| constant_time_eq_str(tok, expected))
+                    .unwrap_or(false)
+            } else {
+                state.device_registry.authenticate(&payload.device_id, tok)
+            }
+        }
+        _ => state.auth_token.is_none() && state.device_registry.list().is_empty(),
+    };
+
+    if !authenticated {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
     let val = serde_json::to_value(&payload).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let _ = state
-        .event_bus
-        .publish(crate::server::event_bus::EngineEvent::AgentHeartbeat(val));
+    let _ = state.event_bus.publish(EngineEvent::AgentHeartbeat(val));
+
+    state
+        .correlation
+        .ingest_agent_telemetry(AgentProcessTelemetryPayload {
+            device_id: payload.device_id,
+            hostname: payload.hostname,
+            os_version: payload.os_version,
+            device_ips: payload.device_ips,
+            sockets: payload.sockets,
+            dns_events: payload.dns_events,
+            active_apps: payload.active_apps,
+            attribution_warnings: payload.attribution_warnings,
+        });
+
     Ok(Json(serde_json::json!({
         "status": "acknowledged",
         "timestamp_unix": std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs()
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct EnrollDeviceRequest {
+    pub device_id: String,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+pub async fn get_enrolled_devices(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "devices": state.device_registry.list(),
+    })))
+}
+
+pub async fn post_enroll_device(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<EnrollDeviceRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
+    match state
+        .device_registry
+        .enroll(req.device_id, req.display_name)
+    {
+        Ok((device, token)) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "device": device,
+            "device_token": token,
+        }))),
+        Err(err) => Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": err,
+        }))),
+    }
+}
+
+pub async fn post_rotate_device(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
+    match state.device_registry.rotate(&id) {
+        Ok((device, token)) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "device": device,
+            "device_token": token,
+        }))),
+        Err(err) => Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": err,
+        }))),
+    }
+}
+
+pub async fn post_revoke_device(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
+    match state.device_registry.revoke(&id) {
+        Ok(device) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "device": device,
+        }))),
+        Err(err) => Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": err,
+        }))),
+    }
+}
+
+pub async fn delete_device(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
+    match state.device_registry.remove(&id) {
+        Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
+        Err(err) => Ok(Json(serde_json::json!({ "ok": false, "error": err }))),
+    }
+}
+
+pub async fn get_intelligence_snapshot(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<CorrelationSnapshot>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    Ok(Json(state.correlation.snapshot()))
+}
+
+#[derive(Deserialize)]
+pub struct LabRunRequest {
+    pub profile: LabProfile,
+}
+
+pub async fn get_lab_status(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    let active = *state.lab_manager.active.read();
+    let runs: Vec<LabRunReport> = state.lab_manager.runs.read().iter().cloned().collect();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "active": active,
+        "runs": runs,
+    })))
+}
+
+pub async fn post_lab_run(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<LabRunRequest>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
+    match run_lab_simulation(req.profile).await {
+        Ok(report) => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            for (idx, f) in report.findings.iter().enumerate() {
+                let env = TelemetryEnvelope {
+                    event_id: format!("{}-{}", report.run_id, idx),
+                    timestamp_ms: now_ms,
+                    device_id: "session-lab-loopback".to_string(),
+                    source_subsystem: "session_lab".to_string(),
+                    event_category: "lab_security_finding".to_string(),
+                    connection_id: None,
+                    confidence: ConfidenceLevel::High,
+                    observation_status: ObservationStatus::Observed,
+                    data: LabSecurityFindingPayload {
+                        run_id: report.run_id.clone(),
+                        profile: format!("{:?}", report.profile),
+                        finding_id: f.id.clone(),
+                        severity: format!("{:?}", f.severity),
+                        title: f.title.clone(),
+                        detail: f.detail.clone(),
+                        recommendation: f.recommendation.clone(),
+                        passed: f.passed,
+                    },
+                };
+                let _ = state
+                    .event_bus
+                    .publish(EngineEvent::LabSecurityFinding(env));
+            }
+            state.lab_manager.record_run(report.clone());
+            Ok(Json(serde_json::json!({
+                "ok": true,
+                "report": report,
+            })))
+        }
+        Err(err) => Ok(Json(serde_json::json!({
+            "ok": false,
+            "error": err,
+        }))),
+    }
+}
+
+pub async fn post_lab_stop(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&headers)?;
+    state.lab_manager.stop();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "active": false,
     })))
 }
 
@@ -279,10 +583,15 @@ pub fn create_app(state: Arc<AppState>) -> Router {
                 origin.to_str().map(is_valid_local_origin).unwrap_or(false)
             },
         ))
-        .allow_methods([axum::http::Method::GET, axum::http::Method::POST])
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::DELETE,
+        ])
         .allow_headers([
             axum::http::header::AUTHORIZATION,
             axum::http::header::CONTENT_TYPE,
+            axum::http::header::HeaderName::from_static("x-rustrict-device-id"),
         ]);
 
     Router::new()
@@ -291,6 +600,15 @@ pub fn create_app(state: Arc<AppState>) -> Router {
         .route("/api/ws", get(ws_handler))
         .route("/api/events", get(ws_handler))
         .route("/api/agent/telemetry", post(post_agent_telemetry))
+        .route("/api/devices", get(get_enrolled_devices))
+        .route("/api/devices/enroll", post(post_enroll_device))
+        .route("/api/devices/{id}/rotate", post(post_rotate_device))
+        .route("/api/devices/{id}/revoke", post(post_revoke_device))
+        .route("/api/devices/{id}", delete(delete_device))
+        .route("/api/intelligence/snapshot", get(get_intelligence_snapshot))
+        .route("/api/lab/status", get(get_lab_status))
+        .route("/api/lab/run", post(post_lab_run))
+        .route("/api/lab/stop", post(post_lab_stop))
         .route("/api/router/status", get(get_router_status))
         .route("/api/router/devices", get(get_router_devices))
         .route("/api/router/policies", get(get_router_policies))

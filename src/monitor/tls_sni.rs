@@ -1,115 +1,674 @@
-/// Dissector for extracting Server Name Indication (SNI) hostnames from TLS ClientHello records.
+use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SniStatus {
+    Extracted,
+    EncryptedEch,
+    Absent,
+    Incomplete,
+    Malformed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsClientHelloMetadata {
+    pub sni: Option<String>,
+    pub sni_status: SniStatus,
+    pub alpn: Vec<String>,
+    pub record_version: u16,
+    pub client_version: u16,
+    pub supported_versions: Vec<u16>,
+    pub effective_tls_version: String,
+    pub cipher_suites: Vec<u16>,
+    pub extensions: Vec<u16>,
+    pub elliptic_curves: Vec<u16>,
+    pub ec_point_formats: Vec<u8>,
+    pub has_ech: bool,
+    pub ja3_string: String,
+    pub ja3_hash: String,
+    pub ja4_fingerprint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsParseResult {
+    Parsed(Box<TlsClientHelloMetadata>),
+    Incomplete { expected_record_len: Option<usize> },
+    NotClientHello,
+    Malformed,
+}
+
+/// Dissector for extracting Server Name Indication (SNI), ALPN, TLS metadata,
+/// and JA3/JA4 fingerprints from TLS ClientHello records and raw handshake frames.
 pub struct TlsSniDissector;
 
 impl TlsSniDissector {
     /// Inspects raw TCP payload bytes, verifies TLS record framing, and parses ClientHello extensions for SNI.
     pub fn extract_sni(payload: &[u8]) -> Option<String> {
-        if payload.len() < 5 || payload[0] != 0x16 {
-            // Must be TLS record type 0x16 (Handshake)
-            return None;
+        match Self::parse_tls_record(payload) {
+            TlsParseResult::Parsed(meta) => meta.sni,
+            _ => None,
         }
+    }
 
+    /// Parses a TLS record-framed ClientHello (`0x16` Handshake record).
+    pub fn parse_tls_record(payload: &[u8]) -> TlsParseResult {
+        if payload.is_empty() {
+            return TlsParseResult::Incomplete {
+                expected_record_len: None,
+            };
+        }
+        if payload[0] != 0x16 {
+            return TlsParseResult::NotClientHello;
+        }
+        if payload.len() < 5 {
+            return TlsParseResult::Incomplete {
+                expected_record_len: None,
+            };
+        }
+        let record_version = u16::from_be_bytes([payload[1], payload[2]]);
+        if !matches!(record_version, 0x0300..=0x0304) {
+            return TlsParseResult::NotClientHello;
+        }
         let record_len = u16::from_be_bytes([payload[3], payload[4]]) as usize;
+        if record_len == 0 || record_len > 16_384 + 2048 {
+            return TlsParseResult::Malformed;
+        }
         let record_end = 5 + record_len;
         if payload.len() < record_end {
-            return None;
+            return TlsParseResult::Incomplete {
+                expected_record_len: Some(record_end),
+            };
+        }
+        Self::parse_client_hello_handshake(&payload[5..record_end], record_version, false)
+    }
+
+    /// Parses a raw TLS Handshake ClientHello (`0x01 || len(3) || body`), used by both
+    /// TCP TLS records and decrypted QUIC Initial CRYPTO frames.
+    pub fn parse_client_hello_handshake(
+        handshake: &[u8],
+        record_version: u16,
+        is_quic: bool,
+    ) -> TlsParseResult {
+        if handshake.is_empty() {
+            return TlsParseResult::Incomplete {
+                expected_record_len: None,
+            };
+        }
+        if handshake[0] != 0x01 {
+            return TlsParseResult::NotClientHello;
+        }
+        if handshake.len() < 4 {
+            return TlsParseResult::Incomplete {
+                expected_record_len: None,
+            };
         }
 
-        let mut offset = 5;
-        // Handshake type: 0x01 == ClientHello
-        if offset >= record_end || payload[offset] != 0x01 {
-            return None;
-        }
-        offset += 1;
-
-        // Handshake payload length (3 bytes)
-        if offset + 3 > record_end {
-            return None;
-        }
-        let hs_len = ((payload[offset] as usize) << 16)
-            | ((payload[offset + 1] as usize) << 8)
-            | (payload[offset + 2] as usize);
-        offset += 3;
-        if offset + hs_len > record_end {
-            return None;
+        let hs_len = ((handshake[1] as usize) << 16)
+            | ((handshake[2] as usize) << 8)
+            | (handshake[3] as usize);
+        let hs_end = 4 + hs_len;
+        if handshake.len() < hs_end {
+            return TlsParseResult::Incomplete {
+                expected_record_len: Some(hs_end),
+            };
         }
 
-        // ClientHello body: Version (2 bytes) + Random (32 bytes) = 34 bytes
-        if offset + 34 > record_end {
-            return None;
+        let mut offset = 4;
+        // ClientHello body: client_version (2) + random (32) = 34 bytes
+        if offset + 34 > hs_end {
+            return TlsParseResult::Malformed;
         }
+        let client_version = u16::from_be_bytes([handshake[offset], handshake[offset + 1]]);
         offset += 34;
 
         // Session ID length (1 byte) + Session ID
-        if offset >= record_end {
-            return None;
+        if offset >= hs_end {
+            return TlsParseResult::Malformed;
         }
-        let session_id_len = payload[offset] as usize;
-        offset += 1 + session_id_len;
+        let session_id_len = handshake[offset] as usize;
+        offset += 1;
+        if offset + session_id_len > hs_end {
+            return TlsParseResult::Malformed;
+        }
+        offset += session_id_len;
 
-        // Cipher suites length (2 bytes) + Cipher suites
-        if offset + 2 > record_end {
-            return None;
+        // Cipher suites
+        if offset + 2 > hs_end {
+            return TlsParseResult::Malformed;
         }
-        let cipher_suites_len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
-        offset += 2 + cipher_suites_len;
-
-        // Compression methods length (1 byte) + Compression methods
-        if offset >= record_end {
-            return None;
-        }
-        let comp_len = payload[offset] as usize;
-        offset += 1 + comp_len;
-
-        // Extensions block length (2 bytes)
-        if offset + 2 > record_end {
-            return None;
-        }
-        let extensions_len = u16::from_be_bytes([payload[offset], payload[offset + 1]]) as usize;
+        let cipher_suites_len =
+            u16::from_be_bytes([handshake[offset], handshake[offset + 1]]) as usize;
         offset += 2;
-        let ext_end = offset + extensions_len;
-        if ext_end > record_end {
+        if !cipher_suites_len.is_multiple_of(2) || offset + cipher_suites_len > hs_end {
+            return TlsParseResult::Malformed;
+        }
+        let mut cipher_suites = Vec::with_capacity(cipher_suites_len / 2);
+        for chunk in handshake[offset..offset + cipher_suites_len].chunks_exact(2) {
+            cipher_suites.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        offset += cipher_suites_len;
+
+        // Compression methods
+        if offset >= hs_end {
+            return TlsParseResult::Malformed;
+        }
+        let comp_len = handshake[offset] as usize;
+        offset += 1;
+        if offset + comp_len > hs_end {
+            return TlsParseResult::Malformed;
+        }
+        offset += comp_len;
+
+        // Extensions (optional in older SSLv3/TLS, standard in modern TLS)
+        let mut sni: Option<String> = None;
+        let mut alpn: Vec<String> = Vec::new();
+        let mut supported_versions: Vec<u16> = Vec::new();
+        let mut extensions: Vec<u16> = Vec::new();
+        let mut elliptic_curves: Vec<u16> = Vec::new();
+        let mut ec_point_formats: Vec<u8> = Vec::new();
+        let mut has_ech = false;
+
+        if offset + 2 <= hs_end {
+            let extensions_len =
+                u16::from_be_bytes([handshake[offset], handshake[offset + 1]]) as usize;
+            offset += 2;
+            let ext_end = offset + extensions_len;
+            if ext_end > hs_end {
+                return TlsParseResult::Malformed;
+            }
+
+            while offset + 4 <= ext_end {
+                let ext_type = u16::from_be_bytes([handshake[offset], handshake[offset + 1]]);
+                let ext_len =
+                    u16::from_be_bytes([handshake[offset + 2], handshake[offset + 3]]) as usize;
+                offset += 4;
+                if offset + ext_len > ext_end {
+                    return TlsParseResult::Malformed;
+                }
+                let ext_data = &handshake[offset..offset + ext_len];
+                extensions.push(ext_type);
+
+                match ext_type {
+                    0x0000 => {
+                        // server_name
+                        if ext_data.len() >= 2 {
+                            let mut sn_off = 2;
+                            while sn_off + 3 <= ext_data.len() {
+                                let name_type = ext_data[sn_off];
+                                let name_len = u16::from_be_bytes([
+                                    ext_data[sn_off + 1],
+                                    ext_data[sn_off + 2],
+                                ]) as usize;
+                                sn_off += 3;
+                                if sn_off + name_len > ext_data.len() {
+                                    break;
+                                }
+                                if name_type == 0x00 {
+                                    if let Ok(host) =
+                                        std::str::from_utf8(&ext_data[sn_off..sn_off + name_len])
+                                    {
+                                        sni = Some(host.to_string());
+                                    }
+                                }
+                                sn_off += name_len;
+                            }
+                        }
+                    }
+                    0x0010 => {
+                        // application_layer_protocol_negotiation (ALPN)
+                        if ext_data.len() >= 2 {
+                            let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                            let mut alpn_off = 2;
+                            let alpn_end = (2 + list_len).min(ext_data.len());
+                            while alpn_off < alpn_end {
+                                let proto_len = ext_data[alpn_off] as usize;
+                                alpn_off += 1;
+                                if alpn_off + proto_len > alpn_end {
+                                    break;
+                                }
+                                if let Ok(proto) =
+                                    std::str::from_utf8(&ext_data[alpn_off..alpn_off + proto_len])
+                                {
+                                    alpn.push(proto.to_string());
+                                }
+                                alpn_off += proto_len;
+                            }
+                        }
+                    }
+                    0x000a => {
+                        // supported_groups (elliptic curves)
+                        if ext_data.len() >= 2 {
+                            let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
+                            let end = (2 + list_len).min(ext_data.len());
+                            for chunk in ext_data[2..end].chunks_exact(2) {
+                                elliptic_curves.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                            }
+                        }
+                    }
+                    0x000b => {
+                        // ec_point_formats
+                        if !ext_data.is_empty() {
+                            let list_len = ext_data[0] as usize;
+                            let end = (1 + list_len).min(ext_data.len());
+                            ec_point_formats.extend_from_slice(&ext_data[1..end]);
+                        }
+                    }
+                    0x002b => {
+                        // supported_versions
+                        if !ext_data.is_empty() {
+                            let list_len = ext_data[0] as usize;
+                            let end = (1 + list_len).min(ext_data.len());
+                            for chunk in ext_data[1..end].chunks_exact(2) {
+                                supported_versions.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                            }
+                        }
+                    }
+                    0xfe0d => {
+                        // encrypted_client_hello (ECH)
+                        has_ech = true;
+                    }
+                    _ => {}
+                }
+
+                offset += ext_len;
+            }
+        }
+
+        let effective_tls_version =
+            resolve_tls_version(client_version, &supported_versions, is_quic);
+        let sni_status = if has_ech
+            && sni
+                .as_deref()
+                .map(is_generic_ech_cover_name)
+                .unwrap_or(true)
+        {
+            SniStatus::EncryptedEch
+        } else if sni.is_some() {
+            SniStatus::Extracted
+        } else if has_ech {
+            SniStatus::EncryptedEch
+        } else {
+            SniStatus::Absent
+        };
+
+        let ja3_string = build_ja3_string(
+            client_version,
+            &cipher_suites,
+            &extensions,
+            &elliptic_curves,
+            &ec_point_formats,
+        );
+        let ja3_hash = md5_hex(ja3_string.as_bytes());
+        let ja4_fingerprint = build_ja4_fingerprint(
+            is_quic,
+            &effective_tls_version,
+            sni.is_some(),
+            &cipher_suites,
+            &extensions,
+            &alpn,
+        );
+
+        TlsParseResult::Parsed(Box::new(TlsClientHelloMetadata {
+            sni,
+            sni_status,
+            alpn,
+            record_version,
+            client_version,
+            supported_versions,
+            effective_tls_version,
+            cipher_suites,
+            extensions,
+            elliptic_curves,
+            ec_point_formats,
+            has_ech,
+            ja3_string,
+            ja3_hash,
+            ja4_fingerprint,
+        }))
+    }
+}
+
+fn is_grease(val: u16) -> bool {
+    (val & 0x0f0f) == 0x0a0a && ((val >> 8) as u8 == (val & 0xff) as u8)
+}
+
+fn is_generic_ech_cover_name(sni: &str) -> bool {
+    // ECH outer SNI is often a CDN cover name like cloudflare-ech.com; keep real SNI if present,
+    // but mark EncryptedEch when a known public ECH cover name is used.
+    sni.eq_ignore_ascii_case("cloudflare-ech.com")
+        || sni.eq_ignore_ascii_case("public.tls.ech")
+        || sni.starts_with("ech-")
+}
+
+fn resolve_tls_version(client_version: u16, supported_versions: &[u16], is_quic: bool) -> String {
+    let best = supported_versions
+        .iter()
+        .copied()
+        .filter(|v| !is_grease(*v))
+        .max()
+        .unwrap_or(client_version);
+    let label = match best {
+        0x0304 => "TLS 1.3",
+        0x0303 => "TLS 1.2",
+        0x0302 => "TLS 1.1",
+        0x0301 => "TLS 1.0",
+        0x0300 => "SSL 3.0",
+        _ => "Unknown",
+    };
+    if is_quic {
+        format!("QUIC/{}", label)
+    } else {
+        label.to_string()
+    }
+}
+
+fn build_ja3_string(
+    client_version: u16,
+    ciphers: &[u16],
+    extensions: &[u16],
+    curves: &[u16],
+    ec_formats: &[u8],
+) -> String {
+    let c = ciphers
+        .iter()
+        .copied()
+        .filter(|v| !is_grease(*v))
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("-");
+    let e = extensions
+        .iter()
+        .copied()
+        .filter(|v| !is_grease(*v))
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("-");
+    let g = curves
+        .iter()
+        .copied()
+        .filter(|v| !is_grease(*v))
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("-");
+    let f = ec_formats
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("-");
+    format!("{},{},{},{},{}", client_version, c, e, g, f)
+}
+
+fn build_ja4_fingerprint(
+    is_quic: bool,
+    effective_version: &str,
+    has_sni: bool,
+    ciphers: &[u16],
+    extensions: &[u16],
+    alpn: &[String],
+) -> String {
+    let proto = if is_quic { 'q' } else { 't' };
+    let ver = if effective_version.contains("1.3") {
+        "13"
+    } else if effective_version.contains("1.2") {
+        "12"
+    } else if effective_version.contains("1.1") {
+        "11"
+    } else if effective_version.contains("1.0") {
+        "10"
+    } else {
+        "00"
+    };
+    let sni_flag = if has_sni { 'd' } else { 'i' };
+
+    let mut clean_ciphers: Vec<u16> = ciphers.iter().copied().filter(|v| !is_grease(*v)).collect();
+    let cipher_count = clean_ciphers.len().min(99);
+    clean_ciphers.sort_unstable();
+
+    let mut clean_exts: Vec<u16> = extensions
+        .iter()
+        .copied()
+        .filter(|v| !is_grease(*v))
+        .collect();
+    let ext_count = clean_exts.len().min(99);
+    // JA4_c excludes SNI (0x0000) and ALPN (0x0010) from sorted extension list
+    let mut ja4_exts: Vec<u16> = clean_exts
+        .drain(..)
+        .filter(|v| *v != 0x0000 && *v != 0x0010)
+        .collect();
+    ja4_exts.sort_unstable();
+
+    let alpn_tag = alpn
+        .first()
+        .map(|a| {
+            let b = a.as_bytes();
+            if b.len() >= 2 {
+                format!("{}{}", b[0] as char, b[b.len() - 1] as char)
+            } else if b.len() == 1 {
+                format!("{}{}", b[0] as char, b[0] as char)
+            } else {
+                "00".to_string()
+            }
+        })
+        .unwrap_or_else(|| "00".to_string());
+
+    let cipher_csv = clean_ciphers
+        .iter()
+        .map(|c| format!("{:04x}", c))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ext_csv = ja4_exts
+        .iter()
+        .map(|e| format!("{:04x}", e))
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let cipher_hash = sha256_prefix12(cipher_csv.as_bytes());
+    let ext_hash = sha256_prefix12(ext_csv.as_bytes());
+
+    format!(
+        "{}{}{}{:02}{:02}{}_{}_{}",
+        proto, ver, sni_flag, cipher_count, ext_count, alpn_tag, cipher_hash, ext_hash
+    )
+}
+
+fn sha256_prefix12(data: &[u8]) -> String {
+    if data.is_empty() {
+        return "000000000000".to_string();
+    }
+    let digest = Sha256::digest(data);
+    digest
+        .iter()
+        .take(6)
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// Compact RFC 1321 MD5 implementation solely for standard JA3 fingerprint digests.
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut msg = input.to_vec();
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(S[i]),
+            );
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for byte in word.to_le_bytes() {
+            out.push_str(&format!("{:02x}", byte));
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TcpFlowId {
+    pub src_ip: Ipv4Addr,
+    pub src_port: u16,
+    pub dst_ip: Ipv4Addr,
+    pub dst_port: u16,
+}
+
+#[derive(Debug)]
+struct PendingHandshakeBuffer {
+    buffer: Vec<u8>,
+    last_updated: Instant,
+}
+
+/// Bounded per-flow TCP ClientHello reassembler with memory/timeout limits
+/// and duplicate-event suppression.
+pub struct TcpHandshakeReassembler {
+    pending: HashMap<TcpFlowId, PendingHandshakeBuffer>,
+    completed: HashMap<TcpFlowId, Instant>,
+    suppressed_non_tls: HashSet<TcpFlowId>,
+    max_flows: usize,
+    max_bytes_per_flow: usize,
+    idle_timeout: Duration,
+}
+
+impl TcpHandshakeReassembler {
+    pub fn new(max_flows: usize, max_bytes_per_flow: usize, idle_timeout: Duration) -> Self {
+        Self {
+            pending: HashMap::new(),
+            completed: HashMap::new(),
+            suppressed_non_tls: HashSet::new(),
+            max_flows: max_flows.max(16),
+            max_bytes_per_flow: max_bytes_per_flow.max(512),
+            idle_timeout,
+        }
+    }
+
+    pub fn active_pending_flows(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Feeds a TCP payload segment for a client->server flow and returns parsed ClientHello
+    /// metadata once complete (at most once per flow).
+    pub fn feed_segment(
+        &mut self,
+        flow: TcpFlowId,
+        tcp_payload: &[u8],
+        now: Instant,
+    ) -> Option<TlsClientHelloMetadata> {
+        if tcp_payload.is_empty()
+            || self.completed.contains_key(&flow)
+            || self.suppressed_non_tls.contains(&flow)
+        {
             return None;
         }
 
-        // Iterate through TLS extensions
-        while offset + 4 <= ext_end {
-            let ext_type = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
-            let ext_len = u16::from_be_bytes([payload[offset + 2], payload[offset + 3]]) as usize;
-            offset += 4;
-            if offset + ext_len > ext_end {
+        self.evict_expired(now);
+
+        if !self.pending.contains_key(&flow) {
+            if tcp_payload[0] != 0x16 {
+                self.suppressed_non_tls.insert(flow);
+                if self.suppressed_non_tls.len() > self.max_flows * 2 {
+                    self.suppressed_non_tls.clear();
+                }
                 return None;
             }
-
-            if ext_type == 0x0000 {
-                // Extension 0x0000: server_name (RFC 6066)
-                if ext_len < 2 {
-                    return None;
-                }
-                let mut sn_offset = offset + 2;
-                let sn_end = offset + ext_len;
-                while sn_offset + 3 <= sn_end {
-                    let name_type = payload[sn_offset];
-                    let name_len =
-                        u16::from_be_bytes([payload[sn_offset + 1], payload[sn_offset + 2]])
-                            as usize;
-                    sn_offset += 3;
-                    if sn_offset + name_len > sn_end {
-                        return None;
-                    }
-                    if name_type == 0x00 {
-                        // Type 0x00: host_name
-                        return std::str::from_utf8(&payload[sn_offset..sn_offset + name_len])
-                            .ok()
-                            .map(|s| s.to_string());
-                    }
-                    sn_offset += name_len;
+            if self.pending.len() >= self.max_flows {
+                if let Some(oldest_key) = self
+                    .pending
+                    .iter()
+                    .min_by_key(|(_, v)| v.last_updated)
+                    .map(|(k, _)| *k)
+                {
+                    self.pending.remove(&oldest_key);
                 }
             }
-
-            offset += ext_len;
+            self.pending.insert(
+                flow,
+                PendingHandshakeBuffer {
+                    buffer: Vec::with_capacity(tcp_payload.len().min(self.max_bytes_per_flow)),
+                    last_updated: now,
+                },
+            );
         }
 
-        None
+        let entry = self.pending.get_mut(&flow)?;
+        entry.last_updated = now;
+        if entry.buffer.len() + tcp_payload.len() > self.max_bytes_per_flow {
+            self.pending.remove(&flow);
+            self.suppressed_non_tls.insert(flow);
+            return None;
+        }
+        entry.buffer.extend_from_slice(tcp_payload);
+
+        match TlsSniDissector::parse_tls_record(&entry.buffer) {
+            TlsParseResult::Parsed(meta) => {
+                self.pending.remove(&flow);
+                self.completed.insert(flow, now);
+                Some(*meta)
+            }
+            TlsParseResult::Incomplete { .. } => None,
+            TlsParseResult::NotClientHello | TlsParseResult::Malformed => {
+                self.pending.remove(&flow);
+                self.suppressed_non_tls.insert(flow);
+                None
+            }
+        }
+    }
+
+    fn evict_expired(&mut self, now: Instant) {
+        let ttl = self.idle_timeout;
+        self.pending
+            .retain(|_, v| now.saturating_duration_since(v.last_updated) <= ttl);
+        self.completed
+            .retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_secs(300));
     }
 }
