@@ -1054,6 +1054,30 @@ fn rollback_failure_poisons_live_registry_and_preserves_backup() {
         ".bak MUST be preserved when rollback fails"
     );
 
+    // Also test post-restore VerifyFinalAcl failure -> .bak STILL preserved, registry poisoned!
+    let dir_post = dir.join("post-restore-verify-fail");
+    let reg_path_post = dir_post.join("enrolled_devices.json");
+    let ops_post = Arc::new(StageInjectedOps::new());
+    let reg_post = DeviceRegistry::with_backend(Arc::new(
+        rustrict::server::FileRegistryBackend::with_ops(reg_path_post.clone(), ops_post.clone()),
+    ));
+    let (_vp, tok_post) = reg_post
+        .enroll("dev-pr".into(), "PostRestore".into())
+        .unwrap();
+    ops_post.set_fail_many(&[FailStage::VerifyFinalAcl]);
+    let err_post = reg_post.rotate("dev-pr").unwrap_err();
+    assert!(
+        err_post.contains("failed final verification") && err_post.contains("preserving backup"),
+        "unexpected post-restore verify error: {}",
+        err_post
+    );
+    assert!(reg_post.is_poisoned());
+    assert!(!reg_post.authenticate("dev-pr", &tok_post));
+    assert!(
+        reg_path_post.with_extension("json.bak").exists(),
+        ".bak MUST be preserved when post-restore final verification fails"
+    );
+
     // Also test initial creation VerifyFinalAcl + RemoveFile failure -> poisoned!
     let dir2 = dir.join("first-create");
     let reg_path2 = dir2.join("enrolled_devices.json");
@@ -1144,7 +1168,161 @@ fn startup_crash_recovery_handles_corrupt_missing_invalid_acl_and_stale_backup()
     let r6 = DeviceRegistry::open_strict(first_reg.clone()).unwrap();
     assert!(r6.list().is_empty());
     assert!(!first_tmp.exists());
-    assert!(!tmp_path.exists() || true);
+    assert!(!first_reg.with_extension("json.recover.tmp").exists());
+    assert!(!first_reg.with_extension("json.bak").exists());
+    assert!(!tmp_path.exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RecoveryFailStage {
+    None,
+    StageCopy,
+    ApplyStagedAcl,
+    ValidateStaged,
+    AtomicReplace,
+    ValidateRestoredPrimary,
+}
+
+struct InjectedRecoveryOps {
+    fail_stage: parking_lot::Mutex<RecoveryFailStage>,
+    inner: rustrict::server::RealRecoveryOps,
+}
+
+impl InjectedRecoveryOps {
+    fn new(fail_stage: RecoveryFailStage) -> Self {
+        Self {
+            fail_stage: parking_lot::Mutex::new(fail_stage),
+            inner: rustrict::server::RealRecoveryOps,
+        }
+    }
+
+    fn set_fail(&self, stage: RecoveryFailStage) {
+        *self.fail_stage.lock() = stage;
+    }
+
+    fn check(&self, stage: RecoveryFailStage) -> Result<(), String> {
+        if *self.fail_stage.lock() == stage {
+            Err(format!("Injected recovery failure ({:?})", stage as u8))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl rustrict::server::RecoveryOps for InjectedRecoveryOps {
+    fn validate_primary(&self, path: &std::path::Path) -> Result<(), String> {
+        if *self.fail_stage.lock() == RecoveryFailStage::ValidateRestoredPrimary {
+            return Err("Primary remains invalid under persistent validation failure".into());
+        }
+        self.inner.validate_primary(path)
+    }
+
+    fn validate_backup(&self, backup: &std::path::Path) -> Result<(), String> {
+        self.inner.validate_backup(backup)
+    }
+
+    fn stage_copy(&self, backup: &std::path::Path, staged: &std::path::Path) -> Result<(), String> {
+        self.check(RecoveryFailStage::StageCopy)?;
+        self.inner.stage_copy(backup, staged)
+    }
+
+    fn apply_staged_acl(&self, staged: &std::path::Path) -> Result<(), String> {
+        self.check(RecoveryFailStage::ApplyStagedAcl)?;
+        self.inner.apply_staged_acl(staged)
+    }
+
+    fn validate_staged(&self, staged: &std::path::Path) -> Result<(), String> {
+        self.check(RecoveryFailStage::ValidateStaged)?;
+        self.inner.validate_staged(staged)
+    }
+
+    fn atomic_replace(
+        &self,
+        staged: &std::path::Path,
+        target: &std::path::Path,
+    ) -> Result<(), String> {
+        self.check(RecoveryFailStage::AtomicReplace)?;
+        self.inner.atomic_replace(staged, target)
+    }
+
+    fn validate_restored_primary(&self, target: &std::path::Path) -> Result<(), String> {
+        self.check(RecoveryFailStage::ValidateRestoredPrimary)?;
+        self.inner.validate_restored_primary(target)
+    }
+
+    fn remove_file(&self, path: &std::path::Path) -> Result<(), String> {
+        self.inner.remove_file(path)
+    }
+}
+
+#[test]
+fn startup_recovery_failure_injection_preserves_backup_and_recovers_on_clean_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustrict-startup-rec-inject-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let reg_path = dir.join("enrolled_devices.json");
+    let bak_path = reg_path.with_extension("json.bak");
+    let recover_tmp = reg_path.with_extension("json.recover.tmp");
+
+    let reg = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+    let (_v, tok) = reg.enroll("dev-inj".into(), "Injected".into()).unwrap();
+    drop(reg);
+
+    for fail_stage in [
+        RecoveryFailStage::StageCopy,
+        RecoveryFailStage::ApplyStagedAcl,
+        RecoveryFailStage::ValidateStaged,
+        RecoveryFailStage::AtomicReplace,
+        RecoveryFailStage::ValidateRestoredPrimary,
+    ] {
+        // Seed valid .bak and corrupt primary
+        std::fs::copy(&reg_path, &bak_path).unwrap();
+        #[cfg(windows)]
+        rustrict::server::restrict_windows_acl(&bak_path).unwrap();
+        std::fs::write(&reg_path, "{corrupted primary").unwrap();
+
+        let ops = InjectedRecoveryOps::new(fail_stage);
+        let err = DeviceRegistry::open_strict_with_recovery_ops(reg_path.clone(), None, &ops)
+            .err()
+            .expect("recovery failure must fail closed");
+        assert!(
+            err.contains("preserving backup"),
+            "error must report backup preservation: {}",
+            err
+        );
+        assert!(bak_path.exists(), ".bak MUST remain intact on failure");
+        assert!(
+            !recover_tmp.exists(),
+            "temporary staging file must not linger after pre-replace failure"
+        );
+
+        // Restart with the same failing environment -> still fails closed with .bak retained
+        let err2 = DeviceRegistry::open_strict_with_recovery_ops(reg_path.clone(), None, &ops)
+            .err()
+            .expect("repeat restart under failure must still fail closed");
+        assert!(err2.contains("preserving backup"));
+        assert!(
+            bak_path.exists(),
+            ".bak MUST remain intact across failed restarts"
+        );
+
+        // Restart once recovery ops succeed -> recovers cleanly and removes .bak
+        ops.set_fail(RecoveryFailStage::None);
+        let recovered =
+            DeviceRegistry::open_strict_with_recovery_ops(reg_path.clone(), None, &ops).unwrap();
+        assert!(recovered.authenticate("dev-inj", &tok));
+        assert!(
+            !bak_path.exists(),
+            ".bak must be removed after verified recovery"
+        );
+        assert!(!recover_tmp.exists());
+        #[cfg(windows)]
+        rustrict::server::verify_windows_acl(&reg_path).unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1152,6 +1330,73 @@ fn startup_crash_recovery_handles_corrupt_missing_invalid_acl_and_stale_backup()
 #[cfg(windows)]
 #[test]
 fn windows_acl_verifier_rejects_unexpected_ace_and_unprotected_dacl() {
+    fn apply_sddl(path: &std::path::Path, sddl: &str) {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                string_security_descriptor: *const u16,
+                string_sd_revision: u32,
+                security_descriptor: *mut *mut c_void,
+                security_descriptor_size: *mut u32,
+            ) -> i32;
+            fn GetSecurityDescriptorDacl(
+                p_security_descriptor: *mut c_void,
+                lpb_dacl_present: *mut i32,
+                p_dacl: *mut *mut c_void,
+                lpb_dacl_defaulted: *mut i32,
+            ) -> i32;
+            fn SetNamedSecurityInfoW(
+                p_object_name: *const u16,
+                object_type: u32,
+                security_info: u32,
+                psid_owner: *mut c_void,
+                psid_group: *mut c_void,
+                p_dacl: *mut c_void,
+                p_sacl: *mut c_void,
+            ) -> u32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        }
+        let sddl_w: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        assert_ne!(
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    sddl_w.as_ptr(),
+                    1,
+                    &mut sd,
+                    std::ptr::null_mut(),
+                )
+            },
+            0
+        );
+        let mut present = 0i32;
+        let mut defaulted = 0i32;
+        let mut dacl: *mut c_void = std::ptr::null_mut();
+        assert_ne!(
+            unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut defaulted) },
+            0
+        );
+        let path_w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let rc = unsafe {
+            SetNamedSecurityInfoW(
+                path_w.as_ptr(),
+                1,
+                0x0000_0004 | 0x8000_0000,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                dacl,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe { LocalFree(sd) };
+        assert_eq!(rc, 0);
+    }
+
     let dir = std::env::temp_dir().join(format!(
         "rustrict-win-acl-exact-test-{}",
         std::process::id()
@@ -1174,7 +1419,7 @@ fn windows_acl_verifier_rejects_unexpected_ace_and_unprotected_dacl() {
     assert!(out.status.success());
     assert!(rustrict::server::verify_windows_acl(&file_path).is_err());
 
-    // Restore clean ACL, then enable inheritance (unprotected DACL) -> must be rejected
+    // 2. Unprotected DACL (inheritance enabled) must be rejected
     rustrict::server::restrict_windows_acl(&file_path).unwrap();
     let out2 = std::process::Command::new("icacls")
         .arg(&file_path)
@@ -1183,6 +1428,56 @@ fn windows_acl_verifier_rejects_unexpected_ace_and_unprotected_dacl() {
         .unwrap();
     assert!(out2.status.success());
     assert!(rustrict::server::verify_windows_acl(&file_path).is_err());
+
+    // 3. On a directory, restrict_windows_acl must apply OICI (0x03) and pass;
+    //    missing OICI or adding NP (NO_PROPAGATE_INHERIT_ACE) must be rejected.
+    let sub_dir = dir.join("acl_dir");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    rustrict::server::restrict_windows_acl(&sub_dir).unwrap();
+    rustrict::server::verify_windows_acl(&sub_dir)
+        .expect("valid protected directory DACL with OICI must pass");
+
+    apply_sddl(&sub_dir, "D:P(A;;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)");
+    assert!(rustrict::server::verify_windows_acl_for_sid_str(&sub_dir, "S-1-5-18").is_err());
+
+    // 4. Tampered inheritance flags (unexpected NP flag) on directory must be rejected
+    apply_sddl(
+        &sub_dir,
+        "D:P(A;OICINP;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)",
+    );
+    assert!(rustrict::server::verify_windows_acl_for_sid_str(&sub_dir, "S-1-5-18").is_err());
+
+    // 5. Tampered ACE count (only 2 ACEs) must be rejected for current user (expects 3 ACEs)
+    apply_sddl(&file_path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+    assert!(rustrict::server::verify_windows_acl(&file_path).is_err());
+
+    // 6. Tampered access mask (GR instead of GA) must be rejected
+    apply_sddl(
+        &file_path,
+        "D:P(A;OICI;GR;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;SY)",
+    );
+    assert!(rustrict::server::verify_windows_acl_for_sid_str(&file_path, "S-1-5-18").is_err());
+
+    // 7. Duplicate-SID LocalSystem case: [SY, BA, SY] (deduplicated by Windows to [SY, BA])
+    //    must PASS for user=S-1-5-18, while missing BA ([SY, S-1-5-19]) or [SY] alone must FAIL.
+    apply_sddl(
+        &file_path,
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
+    );
+    rustrict::server::verify_windows_acl_for_sid_str(&file_path, "S-1-5-18")
+        .expect("LocalSystem duplicate-SID DACL [SY, BA, SY] must pass");
+
+    apply_sddl(&file_path, "D:P(A;OICI;FA;;;SY)");
+    assert!(
+        rustrict::server::verify_windows_acl_for_sid_str(&file_path, "S-1-5-18").is_err(),
+        "Missing BA principal must be rejected even when user is SY"
+    );
+
+    apply_sddl(&file_path, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;LS)");
+    assert!(
+        rustrict::server::verify_windows_acl_for_sid_str(&file_path, "S-1-5-18").is_err(),
+        "Substituting LocalService for BA must be rejected when user is SY"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

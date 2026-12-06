@@ -8,13 +8,14 @@ pub use correlation::{
     ConnectionTupleKey, CorrelatedFlowState, CorrelationConfig, CorrelationEngine,
     CorrelationSnapshot,
 };
-#[cfg(windows)]
-pub use device_registry::verify_windows_acl;
 pub use device_registry::{
     legacy_localappdata_registry_path, resolve_device_registry_path,
     resolve_device_registry_path_with, restrict_windows_acl, DeviceRegistry, EnrolledDeviceView,
-    FileRegistryBackend, PersistError, PersistenceOps, RealFilePersistenceOps, RegistryBackend,
+    FileRegistryBackend, PersistError, PersistenceOps, RealFilePersistenceOps, RealRecoveryOps,
+    RecoveryOps, RegistryBackend,
 };
+#[cfg(windows)]
+pub use device_registry::{verify_windows_acl, verify_windows_acl_for_sid_str};
 pub use event_bus::{EngineEvent, EventBus};
 pub use routes::{create_app, AppState, LabManager, StatusResponse, WsTicketStore};
 

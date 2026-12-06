@@ -145,6 +145,113 @@ pub trait PersistenceOps: Send + Sync {
     fn remove_file(&self, path: &Path) -> Result<(), String>;
 }
 
+/// Low-level filesystem & security operations used by `DeviceRegistry` startup recovery.
+/// Injectable for deterministic recovery failure-injection testing.
+pub trait RecoveryOps: Send + Sync {
+    fn validate_primary(&self, path: &Path) -> Result<(), String>;
+    fn validate_backup(&self, backup: &Path) -> Result<(), String>;
+    fn stage_copy(&self, backup: &Path, staged: &Path) -> Result<(), String>;
+    fn apply_staged_acl(&self, staged: &Path) -> Result<(), String>;
+    fn validate_staged(&self, staged: &Path) -> Result<(), String>;
+    fn atomic_replace(&self, staged: &Path, target: &Path) -> Result<(), String>;
+    fn validate_restored_primary(&self, target: &Path) -> Result<(), String>;
+    fn remove_file(&self, path: &Path) -> Result<(), String>;
+}
+
+pub struct RealRecoveryOps;
+
+fn apply_restrictive_file_permissions(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        restrict_windows_acl(path)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+impl RecoveryOps for RealRecoveryOps {
+    fn validate_primary(&self, path: &Path) -> Result<(), String> {
+        validate_registry_file(path).map(|_| ())
+    }
+
+    fn validate_backup(&self, backup: &Path) -> Result<(), String> {
+        validate_registry_file(backup).map(|_| ())
+    }
+
+    fn stage_copy(&self, backup: &Path, staged: &Path) -> Result<(), String> {
+        std::fs::copy(backup, staged).map(|_| ()).map_err(|e| {
+            format!(
+                "Failed to stage backup '{}' to '{}': {}",
+                backup.display(),
+                staged.display(),
+                e
+            )
+        })
+    }
+
+    fn apply_staged_acl(&self, staged: &Path) -> Result<(), String> {
+        apply_restrictive_file_permissions(staged)
+    }
+
+    fn validate_staged(&self, staged: &Path) -> Result<(), String> {
+        validate_registry_file(staged).map(|_| ())
+    }
+
+    fn atomic_replace(&self, staged: &Path, target: &Path) -> Result<(), String> {
+        std::fs::rename(staged, target).map_err(|e| {
+            format!(
+                "Failed to atomically replace '{}' with staged recovery '{}': {}",
+                target.display(),
+                staged.display(),
+                e
+            )
+        })
+    }
+
+    fn validate_restored_primary(&self, target: &Path) -> Result<(), String> {
+        validate_registry_file(target).map(|_| ())
+    }
+
+    fn remove_file(&self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        std::fs::remove_file(path)
+            .map_err(|e| format!("Failed to remove '{}': {}", path.display(), e))
+    }
+}
+
+fn stage_backup_and_replace_primary(
+    backup: &Path,
+    target: &Path,
+    ops: &dyn RecoveryOps,
+) -> Result<(), String> {
+    ops.validate_backup(backup)?;
+    let staged = target.with_extension("json.recover.tmp");
+    if let Err(e) = ops.stage_copy(backup, &staged) {
+        let _ = ops.remove_file(&staged);
+        return Err(e);
+    }
+    if let Err(e) = ops.apply_staged_acl(&staged) {
+        let _ = ops.remove_file(&staged);
+        return Err(e);
+    }
+    if let Err(e) = ops.validate_staged(&staged) {
+        let _ = ops.remove_file(&staged);
+        return Err(e);
+    }
+    if let Err(e) = ops.atomic_replace(&staged, target) {
+        let _ = ops.remove_file(&staged);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub struct RealFilePersistenceOps;
 
 impl PersistenceOps for RealFilePersistenceOps {
@@ -169,17 +276,7 @@ impl PersistenceOps for RealFilePersistenceOps {
     }
 
     fn apply_temp_acl(&self, tmp: &Path) -> Result<(), String> {
-        #[cfg(windows)]
-        {
-            restrict_windows_acl(tmp)?;
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(tmp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+        apply_restrictive_file_permissions(tmp)
     }
 
     fn verify_temp_acl(&self, tmp: &Path) -> Result<(), String> {
@@ -235,14 +332,7 @@ impl PersistenceOps for RealFilePersistenceOps {
     }
 
     fn restore_backup(&self, backup: &Path, target: &Path) -> Result<(), String> {
-        std::fs::rename(backup, target).map_err(|e| {
-            format!(
-                "Failed to restore backup '{}' to '{}': {}",
-                backup.display(),
-                target.display(),
-                e
-            )
-        })
+        stage_backup_and_replace_primary(backup, target, &RealRecoveryOps)
     }
 
     fn remove_file(&self, path: &Path) -> Result<(), String> {
@@ -325,9 +415,19 @@ impl RegistryBackend for FileRegistryBackend {
                     Ok(()) => {
                         if let Err(restored_err) = self.ops.verify_final_acl(path) {
                             return Err(PersistError::poisoned(format!(
-                                "Post-replace ACL verification failed ({}); backup restored but failed verification ({})",
-                                verify_err, restored_err
+                                "Post-replace ACL verification failed ({}); backup restored to primary but failed final verification ({}); preserving backup '{}'",
+                                verify_err,
+                                restored_err,
+                                backup.display()
                             )));
+                        }
+                        if let Err(rm_err) = self.ops.remove_file(&backup) {
+                            eprintln!(
+                                "[WARN] DeviceRegistry rolled back '{}' but failed to remove backup '{}': {}",
+                                path.display(),
+                                backup.display(),
+                                rm_err
+                            );
                         }
                         return Err(PersistError::clean(format!(
                             "Post-replace ACL verification failed ({}); rolled back to verified backup",
@@ -336,8 +436,10 @@ impl RegistryBackend for FileRegistryBackend {
                     }
                     Err(restore_err) => {
                         return Err(PersistError::poisoned(format!(
-                            "Post-replace ACL verification failed ({}); backup restoration failed ({})",
-                            verify_err, restore_err
+                            "Post-replace ACL verification failed ({}); backup restoration failed ({}); preserving backup '{}'",
+                            verify_err,
+                            restore_err,
+                            backup.display()
                         )));
                     }
                 }
@@ -442,23 +544,38 @@ impl DeviceRegistry {
         persistence_path: PathBuf,
         legacy_per_user_path: Option<&Path>,
     ) -> Result<Self, String> {
+        Self::open_strict_with_recovery_ops(
+            persistence_path,
+            legacy_per_user_path,
+            &RealRecoveryOps,
+        )
+    }
+
+    /// Opens a persistent `DeviceRegistry` using an injectable `RecoveryOps` seam for
+    /// deterministic crash-recovery failure-injection testing.
+    pub fn open_strict_with_recovery_ops(
+        persistence_path: PathBuf,
+        legacy_per_user_path: Option<&Path>,
+        recovery_ops: &dyn RecoveryOps,
+    ) -> Result<Self, String> {
         let mut initial = HashMap::new();
         let tmp_path = persistence_path.with_extension("json.tmp");
+        let recover_tmp_path = persistence_path.with_extension("json.recover.tmp");
         let bak_path = persistence_path.with_extension("json.bak");
         let backend = Arc::new(FileRegistryBackend::new(Some(persistence_path.clone())));
 
         if persistence_path.exists() {
-            match validate_registry_file(&persistence_path) {
-                Ok(list) => {
+            match recovery_ops.validate_primary(&persistence_path) {
+                Ok(()) => {
+                    let list = validate_registry_file(&persistence_path)?;
                     for rec in list {
                         initial.insert(rec.device_id.clone(), rec);
                     }
-                    // Retire stale temp/backup ONLY after primary is validated.
-                    if tmp_path.exists() {
-                        let _ = std::fs::remove_file(&tmp_path);
-                    }
-                    if bak_path.exists() {
-                        let _ = std::fs::remove_file(&bak_path);
+                    // Retire stale temp/recovery/backup ONLY after primary is validated.
+                    for stale in [&tmp_path, &recover_tmp_path, &bak_path] {
+                        if stale.exists() {
+                            let _ = recovery_ops.remove_file(stale);
+                        }
                     }
                 }
                 Err(primary_err) => {
@@ -469,34 +586,45 @@ impl DeviceRegistry {
                             bak_path.display()
                         ));
                     }
-                    let list = validate_registry_file(&bak_path).map_err(|bak_err| {
-                        format!(
-                            "Primary registry invalid ({}) AND backup '{}' invalid ({}); preserving both files",
-                            primary_err,
-                            bak_path.display(),
-                            bak_err
-                        )
-                    })?;
-                    std::fs::rename(&bak_path, &persistence_path).map_err(|e| {
-                        format!(
-                            "Primary registry invalid ({}); failed to restore valid backup '{}': {}",
-                            primary_err,
-                            bak_path.display(),
-                            e
-                        )
-                    })?;
-                    let verified = validate_registry_file(&persistence_path).map_err(|e| {
-                        format!("Restored primary failed post-recovery validation: {}", e)
-                    })?;
+                    stage_backup_and_replace_primary(&bak_path, &persistence_path, recovery_ops)
+                        .map_err(|rec_err| {
+                            format!(
+                                "Primary registry invalid ({}); recovery from backup '{}' failed ({}); preserving backup and primary",
+                                primary_err,
+                                bak_path.display(),
+                                rec_err
+                            )
+                        })?;
+                    recovery_ops
+                        .validate_restored_primary(&persistence_path)
+                        .map_err(|post_err| {
+                            format!(
+                                "Primary registry invalid ({}); restored primary failed post-recovery validation ({}); preserving backup '{}'",
+                                primary_err,
+                                post_err,
+                                bak_path.display()
+                            )
+                        })?;
+                    let verified = validate_registry_file(&persistence_path)?;
+                    let count = verified.len();
                     for rec in verified {
                         initial.insert(rec.device_id.clone(), rec);
                     }
+                    // Only remove .bak after restored primary passes final validation.
+                    if let Err(rm_err) = recovery_ops.remove_file(&bak_path) {
+                        eprintln!(
+                            "[WARN] DeviceRegistry recovered '{}' but failed to remove backup '{}': {}",
+                            persistence_path.display(),
+                            bak_path.display(),
+                            rm_err
+                        );
+                    }
                     if tmp_path.exists() {
-                        let _ = std::fs::remove_file(&tmp_path);
+                        let _ = recovery_ops.remove_file(&tmp_path);
                     }
                     eprintln!(
                         "[DEVICE REGISTRY] Recovered {} device(s) from backup '{}' after primary failure ({}).",
-                        list.len(),
+                        count,
                         bak_path.display(),
                         primary_err
                     );
@@ -514,44 +642,58 @@ impl DeviceRegistry {
             }
         } else if bak_path.exists() {
             // Interrupted replacement or rollback where primary is missing but backup exists.
-            let list = validate_registry_file(&bak_path).map_err(|bak_err| {
-                format!(
-                    "Primary registry '{}' is missing and backup '{}' is invalid ({}); preserving backup",
-                    persistence_path.display(),
-                    bak_path.display(),
-                    bak_err
-                )
-            })?;
-            std::fs::rename(&bak_path, &persistence_path).map_err(|e| {
-                format!(
-                    "Failed to restore backup '{}' to missing primary '{}': {}",
-                    bak_path.display(),
-                    persistence_path.display(),
-                    e
-                )
-            })?;
-            let verified = validate_registry_file(&persistence_path)
-                .map_err(|e| format!("Restored primary failed post-recovery validation: {}", e))?;
+            stage_backup_and_replace_primary(&bak_path, &persistence_path, recovery_ops).map_err(
+                |rec_err| {
+                    format!(
+                        "Primary registry '{}' is missing; recovery from backup '{}' failed ({}); preserving backup",
+                        persistence_path.display(),
+                        bak_path.display(),
+                        rec_err
+                    )
+                },
+            )?;
+            recovery_ops
+                .validate_restored_primary(&persistence_path)
+                .map_err(|post_err| {
+                    format!(
+                        "Restored primary '{}' failed post-recovery validation ({}); preserving backup '{}'",
+                        persistence_path.display(),
+                        post_err,
+                        bak_path.display()
+                    )
+                })?;
+            let verified = validate_registry_file(&persistence_path)?;
+            let count = verified.len();
             for rec in verified {
                 initial.insert(rec.device_id.clone(), rec);
             }
+            if let Err(rm_err) = recovery_ops.remove_file(&bak_path) {
+                eprintln!(
+                    "[WARN] DeviceRegistry recovered '{}' but failed to remove backup '{}': {}",
+                    persistence_path.display(),
+                    bak_path.display(),
+                    rm_err
+                );
+            }
             if tmp_path.exists() {
-                let _ = std::fs::remove_file(&tmp_path);
+                let _ = recovery_ops.remove_file(&tmp_path);
             }
             eprintln!(
                 "[DEVICE REGISTRY] Recovered {} device(s) from backup '{}' to missing primary '{}'.",
-                list.len(),
+                count,
                 bak_path.display(),
                 persistence_path.display()
             );
         } else {
-            // Interrupted first-time creation: never promote uncommitted .tmp.
-            if tmp_path.exists() {
-                let _ = std::fs::remove_file(&tmp_path);
-                eprintln!(
-                    "[DEVICE REGISTRY] Removed uncommitted temporary file '{}' from interrupted initial setup.",
-                    tmp_path.display()
-                );
+            // Interrupted first-time creation: never promote uncommitted .tmp / .recover.tmp.
+            for stale in [&tmp_path, &recover_tmp_path] {
+                if stale.exists() {
+                    let _ = recovery_ops.remove_file(stale);
+                    eprintln!(
+                        "[DEVICE REGISTRY] Removed uncommitted temporary file '{}' from interrupted initial setup.",
+                        stale.display()
+                    );
+                }
             }
             if let Some(legacy) = legacy_per_user_path {
                 if legacy != persistence_path.as_path() && legacy.exists() {
@@ -869,7 +1011,7 @@ pub fn restrict_windows_acl(path: &Path) -> Result<(), String> {
     };
 
     let sddl = format!(
-        "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GA;;;{})",
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
         sid_string
     );
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
@@ -925,12 +1067,63 @@ pub fn restrict_windows_acl(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies on Windows via structured Win32 ACL inspection (`GetNamedSecurityInfoW` +
-/// `GetSecurityDescriptorControl` + `GetAclInformation` + `GetAce` + `EqualSid`) that `path`
-/// has a protected DACL whose complete ACE set grants Full Control exclusively to SYSTEM,
-/// Built-in Administrators, and the current process user SID (with zero unexpected or inherited ACEs).
+/// Verifies on Windows via structured Win32 ACL inspection (`GetNamedSecurityInfoW`,
+/// `GetSecurityDescriptorControl`, `GetAclInformation`, `GetAce`, `IsValidSid`/`GetLengthSid`,
+/// and `EqualSid`) that `path` has a protected DACL with exactly 3 non-inherited `ACCESS_ALLOWED_ACE`
+/// entries (`OICI` inheritance flags, Full Control) matching
+/// `[SYSTEM, Built-in Administrators, current process user SID]` as an exact multiset (preserving
+/// all 3 entries even when two SIDs are equal, e.g., LocalSystem).
 #[cfg(windows)]
 pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
+    verify_windows_acl_with_expected_user_sid(path, None)
+}
+
+#[cfg(windows)]
+pub fn verify_windows_acl_for_sid_str(
+    path: &Path,
+    expected_user_sid_str: &str,
+) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    let wide: Vec<u16> = std::ffi::OsStr::new(expected_user_sid_str)
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    let mut sid: *mut c_void = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut sid) } == 0 || sid.is_null() {
+        return Err(format!(
+            "ConvertStringSidToSidW failed for '{}'",
+            expected_user_sid_str
+        ));
+    }
+    let _guard = LocalGuard(sid);
+    verify_windows_acl_with_expected_user_sid(path, Some(sid))
+}
+
+#[cfg(windows)]
+fn verify_windows_acl_with_expected_user_sid(
+    path: &Path,
+    override_user_sid: Option<*mut std::ffi::c_void>,
+) -> Result<(), String> {
     use std::ffi::c_void;
     use std::os::windows::ffi::OsStrExt;
 
@@ -940,11 +1133,20 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
     const SE_DACL_PROTECTED: u16 = 0x1000;
     const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
     const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const OBJECT_INHERIT_ACE: u8 = 0x01;
+    const CONTAINER_INHERIT_ACE: u8 = 0x02;
     const INHERITED_ACE: u8 = 0x10;
     const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
     const GENERIC_ALL_MASK: u32 = 0x1000_0000;
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
+    const MIN_ACE_HEADER_AND_MASK_BYTES: usize = 8;
+
+    let expected_ace_flags: u8 = if path.is_dir() {
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+    } else {
+        0
+    };
 
     #[repr(C)]
     struct AclSizeInformation {
@@ -1002,6 +1204,8 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
             dw_acl_information_class: u32,
         ) -> i32;
         fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+        fn IsValidSid(p_sid: *mut c_void) -> i32;
+        fn GetLengthSid(p_sid: *mut c_void) -> u32;
         fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> i32;
         fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
         fn OpenProcessToken(
@@ -1025,6 +1229,24 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
+    struct LocalGuard(*mut c_void);
+    impl Drop for LocalGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { LocalFree(self.0) };
+            }
+        }
+    }
+
+    struct HandleGuard(*mut c_void);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
     let path_wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut sd: *mut c_void = std::ptr::null_mut();
     let mut dacl: *mut c_void = std::ptr::null_mut();
@@ -1041,18 +1263,21 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
         )
     };
     if rc != 0 || sd.is_null() {
+        if !sd.is_null() {
+            unsafe { LocalFree(sd) };
+        }
         return Err(format!(
             "GetNamedSecurityInfoW failed on '{}' with Win32 code {}",
             path.display(),
             rc
         ));
     }
+    let _sd_guard = LocalGuard(sd);
 
     let mut control: u16 = 0;
     let mut revision: u32 = 0;
     let ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
     if ok == 0 || (control & SE_DACL_PRESENT) == 0 || (control & SE_DACL_PROTECTED) == 0 {
-        unsafe { LocalFree(sd) };
         return Err(format!(
             "ACL on '{}' is missing or not protected (control=0x{:04x})",
             path.display(),
@@ -1060,70 +1285,66 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
         ));
     }
     if dacl.is_null() {
-        unsafe { LocalFree(sd) };
         return Err(format!(
             "ACL on '{}' has a NULL DACL (grants everyone full access)",
             path.display()
         ));
     }
 
-    // Resolve current user SID
-    let mut token: *mut c_void = std::ptr::null_mut();
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        unsafe { LocalFree(sd) };
-        return Err("OpenProcessToken failed during ACL verification".into());
-    }
-    let mut needed = 0u32;
-    unsafe {
-        GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            std::ptr::null_mut(),
-            0,
-            &mut needed,
-        );
-    }
-    if needed == 0 {
-        unsafe {
-            CloseHandle(token);
-            LocalFree(sd);
+    // Resolve current user SID (unless overridden for duplicate-SID testing)
+    let mut user_buf: Vec<u8> = Vec::new();
+    let user_sid = if let Some(sid) = override_user_sid {
+        sid
+    } else {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0
+            || token.is_null()
+        {
+            return Err("OpenProcessToken failed during ACL verification".into());
         }
-        return Err("GetTokenInformation size query failed during ACL verification".into());
-    }
-    let mut user_buf = vec![0u8; needed as usize];
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TOKEN_USER_CLASS,
-            user_buf.as_mut_ptr() as *mut c_void,
-            needed,
-            &mut needed,
-        )
+        let _token_guard = HandleGuard(token);
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        if needed < std::mem::size_of::<TokenUser>() as u32 {
+            return Err("GetTokenInformation size query failed during ACL verification".into());
+        }
+        user_buf.resize(needed as usize, 0);
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                TOKEN_USER_CLASS,
+                user_buf.as_mut_ptr() as *mut c_void,
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err("GetTokenInformation failed during ACL verification".into());
+        }
+        unsafe { (*(user_buf.as_ptr() as *const TokenUser)).user.sid }
     };
-    unsafe { CloseHandle(token) };
-    if ok == 0 {
-        unsafe { LocalFree(sd) };
-        return Err("GetTokenInformation failed during ACL verification".into());
-    }
-    let user_sid = unsafe { (*(user_buf.as_ptr() as *const TokenUser)).user.sid };
 
     // Resolve SY (S-1-5-18) and BA (S-1-5-32-544)
     let sy_w: Vec<u16> = "S-1-5-18".encode_utf16().chain(Some(0)).collect();
     let ba_w: Vec<u16> = "S-1-5-32-544".encode_utf16().chain(Some(0)).collect();
     let mut sy_sid: *mut c_void = std::ptr::null_mut();
     let mut ba_sid: *mut c_void = std::ptr::null_mut();
-    if unsafe { ConvertStringSidToSidW(sy_w.as_ptr(), &mut sy_sid) } == 0
-        || unsafe { ConvertStringSidToSidW(ba_w.as_ptr(), &mut ba_sid) } == 0
-    {
-        if !sy_sid.is_null() {
-            unsafe { LocalFree(sy_sid) };
-        }
-        if !ba_sid.is_null() {
-            unsafe { LocalFree(ba_sid) };
-        }
-        unsafe { LocalFree(sd) };
-        return Err("ConvertStringSidToSidW failed for SY/BA".into());
+    if unsafe { ConvertStringSidToSidW(sy_w.as_ptr(), &mut sy_sid) } == 0 || sy_sid.is_null() {
+        return Err("ConvertStringSidToSidW failed for SY".into());
     }
+    let _sy_guard = LocalGuard(sy_sid);
+    if unsafe { ConvertStringSidToSidW(ba_w.as_ptr(), &mut ba_sid) } == 0 || ba_sid.is_null() {
+        return Err("ConvertStringSidToSidW failed for BA".into());
+    }
+    let _ba_guard = LocalGuard(ba_sid);
 
     let mut size_info = AclSizeInformation {
         ace_count: 0,
@@ -1139,91 +1360,125 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
         )
     };
     if ok == 0 {
-        unsafe {
-            LocalFree(sy_sid);
-            LocalFree(ba_sid);
-            LocalFree(sd);
-        }
         return Err(format!("GetAclInformation failed on '{}'", path.display()));
     }
 
-    let mut seen_sy = false;
-    let mut seen_ba = false;
-    let mut seen_user = false;
-    let mut check_err: Option<String> = None;
+    let mut unique_expected: Vec<*mut c_void> = Vec::with_capacity(3);
+    for candidate in [sy_sid, ba_sid, user_sid] {
+        if !unique_expected
+            .iter()
+            .any(|&existing| unsafe { EqualSid(existing, candidate) } != 0)
+        {
+            unique_expected.push(candidate);
+        }
+    }
+
+    if size_info.ace_count as usize != unique_expected.len() {
+        return Err(format!(
+            "Expected exactly {} ACEs in protected DACL on '{}', found {}",
+            unique_expected.len(),
+            path.display(),
+            size_info.ace_count
+        ));
+    }
+
+    let mut matched = vec![false; unique_expected.len()];
 
     for idx in 0..size_info.ace_count {
         let mut ace_ptr: *mut c_void = std::ptr::null_mut();
         if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
-            check_err = Some(format!("GetAce({}) failed on '{}'", idx, path.display()));
-            break;
+            return Err(format!("GetAce({}) failed on '{}'", idx, path.display()));
         }
-        let ace = unsafe { &*(ace_ptr as *const AccessAllowedAce) };
-        if ace.header.ace_type != ACCESS_ALLOWED_ACE_TYPE {
-            check_err = Some(format!(
+        let header = unsafe { &*(ace_ptr as *const AceHeader) };
+        if (header.ace_size as usize) < std::mem::size_of::<AccessAllowedAce>() {
+            return Err(format!(
+                "ACE {} on '{}' has invalid ace_size {} (< {})",
+                idx,
+                path.display(),
+                header.ace_size,
+                std::mem::size_of::<AccessAllowedAce>()
+            ));
+        }
+        if header.ace_type != ACCESS_ALLOWED_ACE_TYPE {
+            return Err(format!(
                 "Unexpected ACE type {} at index {} on '{}'",
-                ace.header.ace_type,
+                header.ace_type,
                 idx,
                 path.display()
             ));
-            break;
         }
-        if (ace.header.ace_flags & INHERITED_ACE) != 0 {
-            check_err = Some(format!(
+        if (header.ace_flags & INHERITED_ACE) != 0 {
+            return Err(format!(
                 "Inherited ACE at index {} on '{}' (expected protected non-inherited DACL)",
                 idx,
                 path.display()
             ));
-            break;
         }
+        if header.ace_flags != expected_ace_flags {
+            return Err(format!(
+                "Unexpected ACE inheritance flags 0x{:02x} at index {} on '{}' (expected 0x{:02x})",
+                header.ace_flags,
+                idx,
+                path.display(),
+                expected_ace_flags
+            ));
+        }
+        let ace = unsafe { &*(ace_ptr as *const AccessAllowedAce) };
         if ace.mask != FILE_ALL_ACCESS_MASK && ace.mask != GENERIC_ALL_MASK {
-            check_err = Some(format!(
+            return Err(format!(
                 "Unexpected ACE access mask 0x{:08x} at index {} on '{}'",
                 ace.mask,
                 idx,
                 path.display()
             ));
-            break;
         }
+
         let ace_sid = (&ace.sid_start as *const u32) as *mut c_void;
-        let is_sy = unsafe { EqualSid(ace_sid, sy_sid) } != 0;
-        let is_ba = unsafe { EqualSid(ace_sid, ba_sid) } != 0;
-        let is_user = unsafe { EqualSid(ace_sid, user_sid) } != 0;
-        if !is_sy && !is_ba && !is_user {
-            check_err = Some(format!(
+        if unsafe { IsValidSid(ace_sid) } == 0 {
+            return Err(format!(
+                "ACE {} on '{}' contains an invalid SID",
+                idx,
+                path.display()
+            ));
+        }
+        let sid_len = unsafe { GetLengthSid(ace_sid) } as usize;
+        if MIN_ACE_HEADER_AND_MASK_BYTES + sid_len > header.ace_size as usize {
+            return Err(format!(
+                "ACE {} on '{}' has SID length {} exceeding ace_size {}",
+                idx,
+                path.display(),
+                sid_len,
+                header.ace_size
+            ));
+        }
+
+        if let Some(slot) = (0..unique_expected.len())
+            .find(|&s| !matched[s] && unsafe { EqualSid(ace_sid, unique_expected[s]) } != 0)
+        {
+            matched[slot] = true;
+        } else if unique_expected
+            .iter()
+            .any(|&exp| unsafe { EqualSid(ace_sid, exp) } != 0)
+        {
+            return Err(format!(
+                "Unexpected duplicate principal SID in ACE {} on '{}'",
+                idx,
+                path.display()
+            ));
+        } else {
+            return Err(format!(
                 "Unexpected principal SID in ACE {} on '{}'",
                 idx,
                 path.display()
             ));
-            break;
-        }
-        if is_sy {
-            seen_sy = true;
-        }
-        if is_ba {
-            seen_ba = true;
-        }
-        if is_user {
-            seen_user = true;
         }
     }
 
-    unsafe {
-        LocalFree(sy_sid);
-        LocalFree(ba_sid);
-        LocalFree(sd);
-    }
-
-    if let Some(err) = check_err {
-        return Err(err);
-    }
-    if !seen_sy || !seen_ba || !seen_user {
+    if !matched.iter().all(|&m| m) {
         return Err(format!(
-            "ACL on '{}' is missing required principals (sy={}, ba={}, user={})",
+            "ACL on '{}' is missing required principals (matched={:?})",
             path.display(),
-            seen_sy,
-            seen_ba,
-            seen_user
+            matched
         ));
     }
     Ok(())
