@@ -439,11 +439,14 @@ pub(crate) fn running_under_cargo_test() -> bool {
 /// directory. The hash is the signal that matters: requiring a directory literally named
 /// `target` would also miss every build that sets `CARGO_TARGET_DIR`.
 fn looks_like_cargo_test_binary(exe: &std::path::Path) -> bool {
-    let in_deps_dir = exe
-        .parent()
-        .and_then(|p| p.file_name())
-        .is_some_and(|n| n == "deps");
-    in_deps_dir && is_cargo_hashed_binary(exe)
+    let parent_name = exe.parent().and_then(|p| p.file_name());
+    let in_deps_dir = parent_name.is_some_and(|n| n == "deps");
+    // Cargo 1.95+ build-dir layout places test binaries under `build/<pkg>/<hash>/out/<name>-<hash>`.
+    let in_build_out_dir = parent_name.is_some_and(|n| n == "out")
+        && exe
+            .ancestors()
+            .any(|a| a.file_name().is_some_and(|n| n == "build"));
+    (in_deps_dir || in_build_out_dir) && is_cargo_hashed_binary(exe)
 }
 
 /// Cargo names test artifacts `<crate>-<16 lowercase hex digits>`. Requiring the hash keeps a
@@ -2017,6 +2020,13 @@ mod cargo_test_detection_tests {
     fn hashed_binary_outside_deps_is_not_a_test_binary() {
         assert!(!looks_like_cargo_test_binary(Path::new(
             "C:/Program Files/Rustrict/bin/rustrict-1a2b3c4d5e6f7890.exe"
+        )));
+    }
+
+    #[test]
+    fn hashed_binary_in_build_out_dir_is_a_test_binary() {
+        assert!(looks_like_cargo_test_binary(Path::new(
+            "C:/target/debug/build/rustrict/78d0267b4bc9c6a2/out/test_diagnostics-78d0267b4bc9c6a2.exe"
         )));
     }
 }
