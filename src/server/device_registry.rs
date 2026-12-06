@@ -97,8 +97,36 @@ where
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistError {
+    pub message: String,
+    pub consistency_compromised: bool,
+}
+
+impl PersistError {
+    pub fn clean(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            consistency_compromised: false,
+        }
+    }
+
+    pub fn poisoned(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            consistency_compromised: true,
+        }
+    }
+}
+
+impl std::fmt::Display for PersistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 pub trait RegistryBackend: Send + Sync {
-    fn persist_json(&self, json: &str) -> Result<(), String>;
+    fn persist_json(&self, json: &str) -> Result<(), PersistError>;
     fn path(&self) -> Option<&Path>;
 }
 
@@ -114,7 +142,7 @@ pub trait PersistenceOps: Send + Sync {
     fn atomic_replace(&self, tmp: &Path, target: &Path) -> Result<(), String>;
     fn verify_final_acl(&self, target: &Path) -> Result<(), String>;
     fn restore_backup(&self, backup: &Path, target: &Path) -> Result<(), String>;
-    fn remove_file_best_effort(&self, path: &Path);
+    fn remove_file(&self, path: &Path) -> Result<(), String>;
 }
 
 pub struct RealFilePersistenceOps;
@@ -182,6 +210,11 @@ impl PersistenceOps for RealFilePersistenceOps {
             let _ = std::fs::remove_file(backup);
             return Err(e);
         }
+        #[cfg(windows)]
+        if let Err(e) = verify_windows_acl(backup) {
+            let _ = std::fs::remove_file(backup);
+            return Err(e);
+        }
         Ok(true)
     }
 
@@ -212,8 +245,12 @@ impl PersistenceOps for RealFilePersistenceOps {
         })
     }
 
-    fn remove_file_best_effort(&self, path: &Path) {
-        let _ = std::fs::remove_file(path);
+    fn remove_file(&self, path: &Path) -> Result<(), String> {
+        if !path.exists() {
+            return Ok(());
+        }
+        std::fs::remove_file(path)
+            .map_err(|e| format!("Failed to remove '{}': {}", path.display(), e))
     }
 }
 
@@ -239,60 +276,100 @@ impl FileRegistryBackend {
 }
 
 impl RegistryBackend for FileRegistryBackend {
-    fn persist_json(&self, json: &str) -> Result<(), String> {
+    fn persist_json(&self, json: &str) -> Result<(), PersistError> {
         let Some(ref path) = self.persistence_path else {
             return Ok(());
         };
         if let Some(parent) = path.parent() {
-            self.ops.ensure_dir(parent)?;
-            self.ops.apply_dir_acl(parent)?;
+            self.ops.ensure_dir(parent).map_err(PersistError::clean)?;
+            self.ops
+                .apply_dir_acl(parent)
+                .map_err(PersistError::clean)?;
         }
         let tmp = path.with_extension("json.tmp");
         let backup = path.with_extension("json.bak");
 
         if let Err(e) = self.ops.write_temp(&tmp, json) {
-            self.ops.remove_file_best_effort(&tmp);
-            return Err(e);
+            let _ = self.ops.remove_file(&tmp);
+            return Err(PersistError::clean(e));
         }
         if let Err(e) = self.ops.apply_temp_acl(&tmp) {
-            self.ops.remove_file_best_effort(&tmp);
-            return Err(e);
+            let _ = self.ops.remove_file(&tmp);
+            return Err(PersistError::clean(e));
         }
         if let Err(e) = self.ops.verify_temp_acl(&tmp) {
-            self.ops.remove_file_best_effort(&tmp);
-            return Err(e);
+            let _ = self.ops.remove_file(&tmp);
+            return Err(PersistError::clean(e));
         }
 
         let had_backup = match self.ops.backup_existing(path, &backup) {
             Ok(b) => b,
             Err(e) => {
-                self.ops.remove_file_best_effort(&tmp);
-                return Err(e);
+                let _ = self.ops.remove_file(&tmp);
+                let _ = self.ops.remove_file(&backup);
+                return Err(PersistError::clean(e));
             }
         };
 
         if let Err(e) = self.ops.atomic_replace(&tmp, path) {
-            self.ops.remove_file_best_effort(&tmp);
+            let _ = self.ops.remove_file(&tmp);
             if had_backup {
-                self.ops.remove_file_best_effort(&backup);
+                let _ = self.ops.remove_file(&backup);
             }
-            return Err(e);
+            return Err(PersistError::clean(e));
         }
 
-        if let Err(e) = self.ops.verify_final_acl(path) {
+        if let Err(verify_err) = self.ops.verify_final_acl(path) {
             if had_backup {
-                let _ = self.ops.restore_backup(&backup, path);
+                match self.ops.restore_backup(&backup, path) {
+                    Ok(()) => {
+                        if let Err(restored_err) = self.ops.verify_final_acl(path) {
+                            return Err(PersistError::poisoned(format!(
+                                "Post-replace ACL verification failed ({}); backup restored but failed verification ({})",
+                                verify_err, restored_err
+                            )));
+                        }
+                        return Err(PersistError::clean(format!(
+                            "Post-replace ACL verification failed ({}); rolled back to verified backup",
+                            verify_err
+                        )));
+                    }
+                    Err(restore_err) => {
+                        return Err(PersistError::poisoned(format!(
+                            "Post-replace ACL verification failed ({}); backup restoration failed ({})",
+                            verify_err, restore_err
+                        )));
+                    }
+                }
             } else {
-                self.ops.remove_file_best_effort(path);
+                match self.ops.remove_file(path) {
+                    Ok(()) => {
+                        return Err(PersistError::clean(format!(
+                            "Post-replace ACL verification failed on initial creation ({}); removed unverified file",
+                            verify_err
+                        )));
+                    }
+                    Err(rm_err) => {
+                        return Err(PersistError::poisoned(format!(
+                            "Post-replace ACL verification failed on initial creation ({}); failed to remove '{}': {}",
+                            verify_err,
+                            path.display(),
+                            rm_err
+                        )));
+                    }
+                }
             }
-            return Err(format!(
-                "Post-replace ACL verification failed (rolled back): {}",
-                e
-            ));
         }
 
         if had_backup {
-            self.ops.remove_file_best_effort(&backup);
+            if let Err(e) = self.ops.remove_file(&backup) {
+                eprintln!(
+                    "[WARN] DeviceRegistry committed '{}' but failed to remove stale backup '{}': {}",
+                    path.display(),
+                    backup.display(),
+                    e
+                );
+            }
         }
         Ok(())
     }
@@ -305,6 +382,23 @@ impl RegistryBackend for FileRegistryBackend {
 pub struct DeviceRegistry {
     records: RwLock<HashMap<String, StoredDeviceRecord>>,
     backend: Arc<dyn RegistryBackend>,
+    poisoned_reason: RwLock<Option<String>>,
+}
+
+fn validate_registry_file(path: &Path) -> Result<Vec<StoredDeviceRecord>, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("Failed to read device registry '{}': {}", path.display(), e))?;
+    if raw.trim().is_empty() {
+        return Err(format!(
+            "Device registry '{}' is empty/truncated (refusing to treat as valid)",
+            path.display()
+        ));
+    }
+    let list: Vec<StoredDeviceRecord> = serde_json::from_str(&raw)
+        .map_err(|e| format!("Device registry '{}' is corrupted: {}", path.display(), e))?;
+    #[cfg(windows)]
+    verify_windows_acl(path)?;
+    Ok(list)
 }
 
 impl DeviceRegistry {
@@ -314,6 +408,7 @@ impl DeviceRegistry {
         Self {
             records: RwLock::new(HashMap::new()),
             backend: Arc::new(FileRegistryBackend::new(None)),
+            poisoned_reason: RwLock::new(None),
         }
     }
 
@@ -322,7 +417,16 @@ impl DeviceRegistry {
         Self {
             records: RwLock::new(HashMap::new()),
             backend,
+            poisoned_reason: RwLock::new(None),
         }
+    }
+
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned_reason.read().is_some()
+    }
+
+    pub fn poisoned_reason(&self) -> Option<String> {
+        self.poisoned_reason.read().clone()
     }
 
     /// Opens a persistent `DeviceRegistry` and fails closed if an existing registry
@@ -331,45 +435,74 @@ impl DeviceRegistry {
         Self::open_strict_with_migration(persistence_path, None)
     }
 
-    /// Opens a persistent per-machine `DeviceRegistry`, safely migrating an existing legacy
-    /// per-user (`%LOCALAPPDATA%`) registry if the per-machine target does not yet exist.
+    /// Opens a persistent per-machine `DeviceRegistry` with crash recovery before cleanup,
+    /// safely migrating an existing legacy per-user (`%LOCALAPPDATA%`) registry only when no
+    /// primary or backup registry state exists.
     pub fn open_strict_with_migration(
         persistence_path: PathBuf,
         legacy_per_user_path: Option<&Path>,
     ) -> Result<Self, String> {
         let mut initial = HashMap::new();
-        // Clean up any leftover temp/backup files from an interrupted write when primary exists.
         let tmp_path = persistence_path.with_extension("json.tmp");
-        if tmp_path.exists() && persistence_path.exists() {
-            let _ = std::fs::remove_file(&tmp_path);
-        }
         let bak_path = persistence_path.with_extension("json.bak");
-        if bak_path.exists() && persistence_path.exists() {
-            let _ = std::fs::remove_file(&bak_path);
-        }
-
         let backend = Arc::new(FileRegistryBackend::new(Some(persistence_path.clone())));
 
         if persistence_path.exists() {
-            let raw = std::fs::read_to_string(&persistence_path).map_err(|e| {
-                format!(
-                    "Failed to read device registry '{}': {}",
-                    persistence_path.display(),
-                    e
-                )
-            })?;
-            if !raw.trim().is_empty() {
-                let list: Vec<StoredDeviceRecord> = serde_json::from_str(&raw).map_err(|e| {
-                    format!(
-                        "Device registry '{}' is corrupted (refusing to start with empty state): {}",
-                        persistence_path.display(),
-                        e
-                    )
-                })?;
-                for rec in list {
-                    initial.insert(rec.device_id.clone(), rec);
+            match validate_registry_file(&persistence_path) {
+                Ok(list) => {
+                    for rec in list {
+                        initial.insert(rec.device_id.clone(), rec);
+                    }
+                    // Retire stale temp/backup ONLY after primary is validated.
+                    if tmp_path.exists() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                    if bak_path.exists() {
+                        let _ = std::fs::remove_file(&bak_path);
+                    }
+                }
+                Err(primary_err) => {
+                    if !bak_path.exists() {
+                        return Err(format!(
+                            "{} (no backup '{}' available; preserving files on disk)",
+                            primary_err,
+                            bak_path.display()
+                        ));
+                    }
+                    let list = validate_registry_file(&bak_path).map_err(|bak_err| {
+                        format!(
+                            "Primary registry invalid ({}) AND backup '{}' invalid ({}); preserving both files",
+                            primary_err,
+                            bak_path.display(),
+                            bak_err
+                        )
+                    })?;
+                    std::fs::rename(&bak_path, &persistence_path).map_err(|e| {
+                        format!(
+                            "Primary registry invalid ({}); failed to restore valid backup '{}': {}",
+                            primary_err,
+                            bak_path.display(),
+                            e
+                        )
+                    })?;
+                    let verified = validate_registry_file(&persistence_path).map_err(|e| {
+                        format!("Restored primary failed post-recovery validation: {}", e)
+                    })?;
+                    for rec in verified {
+                        initial.insert(rec.device_id.clone(), rec);
+                    }
+                    if tmp_path.exists() {
+                        let _ = std::fs::remove_file(&tmp_path);
+                    }
+                    eprintln!(
+                        "[DEVICE REGISTRY] Recovered {} device(s) from backup '{}' after primary failure ({}).",
+                        list.len(),
+                        bak_path.display(),
+                        primary_err
+                    );
                 }
             }
+
             if let Some(legacy) = legacy_per_user_path {
                 if legacy != persistence_path.as_path() && legacy.exists() {
                     eprintln!(
@@ -379,36 +512,80 @@ impl DeviceRegistry {
                     );
                 }
             }
-        } else if let Some(legacy) = legacy_per_user_path {
-            if legacy != persistence_path.as_path() && legacy.exists() {
-                let raw = std::fs::read_to_string(legacy).map_err(|e| {
-                    format!(
-                        "Failed to read legacy per-user device registry '{}': {}",
-                        legacy.display(),
-                        e
-                    )
-                })?;
-                if !raw.trim().is_empty() {
-                    let list: Vec<StoredDeviceRecord> =
-                        serde_json::from_str(&raw).map_err(|e| {
-                            format!(
-                            "Legacy device registry '{}' is corrupted (refusing to migrate): {}",
+        } else if bak_path.exists() {
+            // Interrupted replacement or rollback where primary is missing but backup exists.
+            let list = validate_registry_file(&bak_path).map_err(|bak_err| {
+                format!(
+                    "Primary registry '{}' is missing and backup '{}' is invalid ({}); preserving backup",
+                    persistence_path.display(),
+                    bak_path.display(),
+                    bak_err
+                )
+            })?;
+            std::fs::rename(&bak_path, &persistence_path).map_err(|e| {
+                format!(
+                    "Failed to restore backup '{}' to missing primary '{}': {}",
+                    bak_path.display(),
+                    persistence_path.display(),
+                    e
+                )
+            })?;
+            let verified = validate_registry_file(&persistence_path)
+                .map_err(|e| format!("Restored primary failed post-recovery validation: {}", e))?;
+            for rec in verified {
+                initial.insert(rec.device_id.clone(), rec);
+            }
+            if tmp_path.exists() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            eprintln!(
+                "[DEVICE REGISTRY] Recovered {} device(s) from backup '{}' to missing primary '{}'.",
+                list.len(),
+                bak_path.display(),
+                persistence_path.display()
+            );
+        } else {
+            // Interrupted first-time creation: never promote uncommitted .tmp.
+            if tmp_path.exists() {
+                let _ = std::fs::remove_file(&tmp_path);
+                eprintln!(
+                    "[DEVICE REGISTRY] Removed uncommitted temporary file '{}' from interrupted initial setup.",
+                    tmp_path.display()
+                );
+            }
+            if let Some(legacy) = legacy_per_user_path {
+                if legacy != persistence_path.as_path() && legacy.exists() {
+                    let raw = std::fs::read_to_string(legacy).map_err(|e| {
+                        format!(
+                            "Failed to read legacy per-user device registry '{}': {}",
                             legacy.display(),
                             e
                         )
-                        })?;
-                    for rec in &list {
-                        initial.insert(rec.device_id.clone(), rec.clone());
+                    })?;
+                    if !raw.trim().is_empty() {
+                        let list: Vec<StoredDeviceRecord> =
+                            serde_json::from_str(&raw).map_err(|e| {
+                                format!(
+                                    "Legacy device registry '{}' is corrupted (refusing to migrate): {}",
+                                    legacy.display(),
+                                    e
+                                )
+                            })?;
+                        for rec in &list {
+                            initial.insert(rec.device_id.clone(), rec.clone());
+                        }
+                        let migrated_json =
+                            serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
+                        backend
+                            .persist_json(&migrated_json)
+                            .map_err(|e| e.message)?;
+                        eprintln!(
+                            "[DEVICE REGISTRY] Migrated {} device(s) from legacy per-user path '{}' to per-machine path '{}'.",
+                            list.len(),
+                            legacy.display(),
+                            persistence_path.display()
+                        );
                     }
-                    let migrated_json =
-                        serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-                    backend.persist_json(&migrated_json)?;
-                    eprintln!(
-                        "[DEVICE REGISTRY] Migrated {} device(s) from legacy per-user path '{}' to per-machine path '{}'.",
-                        list.len(),
-                        legacy.display(),
-                        persistence_path.display()
-                    );
                 }
             }
         }
@@ -416,6 +593,7 @@ impl DeviceRegistry {
         Ok(Self {
             records: RwLock::new(initial),
             backend,
+            poisoned_reason: RwLock::new(None),
         })
     }
 
@@ -423,11 +601,22 @@ impl DeviceRegistry {
         self.backend.path()
     }
 
+    fn ensure_not_poisoned(&self) -> Result<(), String> {
+        if let Some(ref reason) = *self.poisoned_reason.read() {
+            return Err(format!(
+                "DeviceRegistry is poisoned after unrecovered persistence failure: {}",
+                reason
+            ));
+        }
+        Ok(())
+    }
+
     pub fn enroll(
         &self,
         device_id: String,
         display_name: String,
     ) -> Result<(EnrolledDeviceView, String), String> {
+        self.ensure_not_poisoned()?;
         let clean_id = device_id.trim().to_string();
         if clean_id.is_empty() || clean_id.len() > 128 {
             return Err("device_id must be 1..=128 characters".into());
@@ -452,6 +641,7 @@ impl DeviceRegistry {
         let view = EnrolledDeviceView::from(&rec);
 
         let mut guard = self.records.write();
+        self.ensure_not_poisoned()?;
         let mut staged = guard.clone();
         staged.insert(clean_id, rec);
         self.persist_map(&staged)?;
@@ -460,9 +650,11 @@ impl DeviceRegistry {
     }
 
     pub fn rotate(&self, device_id: &str) -> Result<(EnrolledDeviceView, String), String> {
+        self.ensure_not_poisoned()?;
         let raw_token = generate_device_token()?;
         let token_hash_hex = hash_token_hex(&raw_token);
         let mut guard = self.records.write();
+        self.ensure_not_poisoned()?;
         let mut staged = guard.clone();
         let rec = staged
             .get_mut(device_id)
@@ -477,7 +669,9 @@ impl DeviceRegistry {
     }
 
     pub fn revoke(&self, device_id: &str) -> Result<EnrolledDeviceView, String> {
+        self.ensure_not_poisoned()?;
         let mut guard = self.records.write();
+        self.ensure_not_poisoned()?;
         let mut staged = guard.clone();
         let rec = staged
             .get_mut(device_id)
@@ -490,7 +684,9 @@ impl DeviceRegistry {
     }
 
     pub fn remove(&self, device_id: &str) -> Result<(), String> {
+        self.ensure_not_poisoned()?;
         let mut guard = self.records.write();
+        self.ensure_not_poisoned()?;
         let mut staged = guard.clone();
         if staged.remove(device_id).is_none() {
             return Err(format!("Device '{}' not found", device_id));
@@ -501,8 +697,14 @@ impl DeviceRegistry {
     }
 
     pub fn authenticate(&self, device_id: &str, raw_token: &str) -> bool {
+        if self.is_poisoned() {
+            return false;
+        }
         let candidate_hash = hash_token_hex(raw_token);
         let mut guard = self.records.write();
+        if self.is_poisoned() {
+            return false;
+        }
         let Some(rec) = guard.get_mut(device_id) else {
             return false;
         };
@@ -530,7 +732,13 @@ impl DeviceRegistry {
         let mut list: Vec<&StoredDeviceRecord> = map.values().collect();
         list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-        self.backend.persist_json(&json)
+        if let Err(err) = self.backend.persist_json(&json) {
+            if err.consistency_compromised {
+                *self.poisoned_reason.write() = Some(err.message.clone());
+            }
+            return Err(err.message);
+        }
+        Ok(())
     }
 }
 
@@ -717,8 +925,10 @@ pub fn restrict_windows_acl(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Verifies on Windows that `path` has a protected DACL (`D:P(...)`) granting access only
-/// to SYSTEM, Administrators, and the current user SID (no Everyone/Users/Authenticated Users).
+/// Verifies on Windows via structured Win32 ACL inspection (`GetNamedSecurityInfoW` +
+/// `GetSecurityDescriptorControl` + `GetAclInformation` + `GetAce` + `EqualSid`) that `path`
+/// has a protected DACL whose complete ACE set grants Full Control exclusively to SYSTEM,
+/// Built-in Administrators, and the current process user SID (with zero unexpected or inherited ACEs).
 #[cfg(windows)]
 pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
     use std::ffi::c_void;
@@ -726,7 +936,47 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
 
     const SE_FILE_OBJECT: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    const SDDL_REVISION_1: u32 = 1;
+    const SE_DACL_PRESENT: u16 = 0x0004;
+    const SE_DACL_PROTECTED: u16 = 0x1000;
+    const ACL_SIZE_INFORMATION_CLASS: u32 = 2;
+    const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+    const INHERITED_ACE: u8 = 0x10;
+    const FILE_ALL_ACCESS_MASK: u32 = 0x001F_01FF;
+    const GENERIC_ALL_MASK: u32 = 0x1000_0000;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    struct AclSizeInformation {
+        ace_count: u32,
+        acl_bytes_in_use: u32,
+        acl_bytes_free: u32,
+    }
+
+    #[repr(C)]
+    struct AceHeader {
+        ace_type: u8,
+        ace_flags: u8,
+        ace_size: u16,
+    }
+
+    #[repr(C)]
+    struct AccessAllowedAce {
+        header: AceHeader,
+        mask: u32,
+        sid_start: u32,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -740,17 +990,38 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
             pp_sacl: *mut *mut c_void,
             pp_security_descriptor: *mut *mut c_void,
         ) -> u32;
-        fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            security_descriptor: *mut c_void,
-            requested_string_sd_revision: u32,
-            security_information: u32,
-            string_security_descriptor: *mut *mut u16,
-            string_security_descriptor_len: *mut u32,
+        fn GetSecurityDescriptorControl(
+            p_security_descriptor: *mut c_void,
+            p_control: *mut u16,
+            lpdw_revision: *mut u32,
+        ) -> i32;
+        fn GetAclInformation(
+            p_acl: *mut c_void,
+            p_acl_information: *mut c_void,
+            n_acl_information_length: u32,
+            dw_acl_information_class: u32,
+        ) -> i32;
+        fn GetAce(p_acl: *mut c_void, dw_ace_index: u32, p_ace: *mut *mut c_void) -> i32;
+        fn EqualSid(p_sid1: *mut c_void, p_sid2: *mut c_void) -> i32;
+        fn ConvertStringSidToSidW(string_sid: *const u16, sid: *mut *mut c_void) -> i32;
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
         ) -> i32;
     }
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
         fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     }
 
@@ -777,57 +1048,183 @@ pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
         ));
     }
 
-    let mut sddl_ptr: *mut u16 = std::ptr::null_mut();
-    let mut sddl_len: u32 = 0;
-    let ok = unsafe {
-        ConvertSecurityDescriptorToStringSecurityDescriptorW(
-            sd,
-            SDDL_REVISION_1,
-            DACL_SECURITY_INFORMATION,
-            &mut sddl_ptr,
-            &mut sddl_len,
-        )
-    };
-    unsafe {
-        LocalFree(sd);
-    }
-    if ok == 0 || sddl_ptr.is_null() {
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    let ok = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
+    if ok == 0 || (control & SE_DACL_PRESENT) == 0 || (control & SE_DACL_PROTECTED) == 0 {
+        unsafe { LocalFree(sd) };
         return Err(format!(
-            "ConvertSecurityDescriptorToStringSecurityDescriptorW failed on '{}'",
+            "ACL on '{}' is missing or not protected (control=0x{:04x})",
+            path.display(),
+            control
+        ));
+    }
+    if dacl.is_null() {
+        unsafe { LocalFree(sd) };
+        return Err(format!(
+            "ACL on '{}' has a NULL DACL (grants everyone full access)",
             path.display()
         ));
     }
-    let sddl = unsafe {
-        let mut len = 0usize;
-        while *sddl_ptr.add(len) != 0 {
-            len += 1;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(sddl_ptr, len));
-        LocalFree(sddl_ptr as *mut c_void);
-        s
-    };
 
-    let is_protected = sddl
-        .strip_prefix("D:")
-        .and_then(|rest| rest.split('(').next())
-        .map(|flags| flags.contains('P'))
-        .unwrap_or(false);
-    if !is_protected {
-        return Err(format!(
-            "ACL on '{}' is not protected (SDDL: {})",
-            path.display(),
-            sddl
-        ));
+    // Resolve current user SID
+    let mut token: *mut c_void = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        unsafe { LocalFree(sd) };
+        return Err("OpenProcessToken failed during ACL verification".into());
     }
-    for forbidden in [";;;WD)", ";;;BU)", ";;;AU)"] {
-        if sddl.contains(forbidden) {
-            return Err(format!(
-                "ACL on '{}' permits broad principal {} (SDDL: {})",
-                path.display(),
-                forbidden,
-                sddl
-            ));
+    let mut needed = 0u32;
+    unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+    }
+    if needed == 0 {
+        unsafe {
+            CloseHandle(token);
+            LocalFree(sd);
         }
+        return Err("GetTokenInformation size query failed during ACL verification".into());
+    }
+    let mut user_buf = vec![0u8; needed as usize];
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            user_buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        unsafe { LocalFree(sd) };
+        return Err("GetTokenInformation failed during ACL verification".into());
+    }
+    let user_sid = unsafe { (*(user_buf.as_ptr() as *const TokenUser)).user.sid };
+
+    // Resolve SY (S-1-5-18) and BA (S-1-5-32-544)
+    let sy_w: Vec<u16> = "S-1-5-18".encode_utf16().chain(Some(0)).collect();
+    let ba_w: Vec<u16> = "S-1-5-32-544".encode_utf16().chain(Some(0)).collect();
+    let mut sy_sid: *mut c_void = std::ptr::null_mut();
+    let mut ba_sid: *mut c_void = std::ptr::null_mut();
+    if unsafe { ConvertStringSidToSidW(sy_w.as_ptr(), &mut sy_sid) } == 0
+        || unsafe { ConvertStringSidToSidW(ba_w.as_ptr(), &mut ba_sid) } == 0
+    {
+        if !sy_sid.is_null() {
+            unsafe { LocalFree(sy_sid) };
+        }
+        if !ba_sid.is_null() {
+            unsafe { LocalFree(ba_sid) };
+        }
+        unsafe { LocalFree(sd) };
+        return Err("ConvertStringSidToSidW failed for SY/BA".into());
+    }
+
+    let mut size_info = AclSizeInformation {
+        ace_count: 0,
+        acl_bytes_in_use: 0,
+        acl_bytes_free: 0,
+    };
+    let ok = unsafe {
+        GetAclInformation(
+            dacl,
+            &mut size_info as *mut AclSizeInformation as *mut c_void,
+            std::mem::size_of::<AclSizeInformation>() as u32,
+            ACL_SIZE_INFORMATION_CLASS,
+        )
+    };
+    if ok == 0 {
+        unsafe {
+            LocalFree(sy_sid);
+            LocalFree(ba_sid);
+            LocalFree(sd);
+        }
+        return Err(format!("GetAclInformation failed on '{}'", path.display()));
+    }
+
+    let mut seen_sy = false;
+    let mut seen_ba = false;
+    let mut seen_user = false;
+    let mut check_err: Option<String> = None;
+
+    for idx in 0..size_info.ace_count {
+        let mut ace_ptr: *mut c_void = std::ptr::null_mut();
+        if unsafe { GetAce(dacl, idx, &mut ace_ptr) } == 0 || ace_ptr.is_null() {
+            check_err = Some(format!("GetAce({}) failed on '{}'", idx, path.display()));
+            break;
+        }
+        let ace = unsafe { &*(ace_ptr as *const AccessAllowedAce) };
+        if ace.header.ace_type != ACCESS_ALLOWED_ACE_TYPE {
+            check_err = Some(format!(
+                "Unexpected ACE type {} at index {} on '{}'",
+                ace.header.ace_type,
+                idx,
+                path.display()
+            ));
+            break;
+        }
+        if (ace.header.ace_flags & INHERITED_ACE) != 0 {
+            check_err = Some(format!(
+                "Inherited ACE at index {} on '{}' (expected protected non-inherited DACL)",
+                idx,
+                path.display()
+            ));
+            break;
+        }
+        if ace.mask != FILE_ALL_ACCESS_MASK && ace.mask != GENERIC_ALL_MASK {
+            check_err = Some(format!(
+                "Unexpected ACE access mask 0x{:08x} at index {} on '{}'",
+                ace.mask,
+                idx,
+                path.display()
+            ));
+            break;
+        }
+        let ace_sid = (&ace.sid_start as *const u32) as *mut c_void;
+        let is_sy = unsafe { EqualSid(ace_sid, sy_sid) } != 0;
+        let is_ba = unsafe { EqualSid(ace_sid, ba_sid) } != 0;
+        let is_user = unsafe { EqualSid(ace_sid, user_sid) } != 0;
+        if !is_sy && !is_ba && !is_user {
+            check_err = Some(format!(
+                "Unexpected principal SID in ACE {} on '{}'",
+                idx,
+                path.display()
+            ));
+            break;
+        }
+        if is_sy {
+            seen_sy = true;
+        }
+        if is_ba {
+            seen_ba = true;
+        }
+        if is_user {
+            seen_user = true;
+        }
+    }
+
+    unsafe {
+        LocalFree(sy_sid);
+        LocalFree(ba_sid);
+        LocalFree(sd);
+    }
+
+    if let Some(err) = check_err {
+        return Err(err);
+    }
+    if !seen_sy || !seen_ba || !seen_user {
+        return Err(format!(
+            "ACL on '{}' is missing required principals (sy={}, ba={}, user={})",
+            path.display(),
+            seen_sy,
+            seen_ba,
+            seen_user
+        ));
     }
     Ok(())
 }

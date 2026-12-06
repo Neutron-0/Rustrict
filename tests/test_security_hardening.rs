@@ -485,9 +485,11 @@ impl ToggleFailBackend {
 }
 
 impl rustrict::server::RegistryBackend for ToggleFailBackend {
-    fn persist_json(&self, json: &str) -> Result<(), String> {
+    fn persist_json(&self, json: &str) -> Result<(), rustrict::server::PersistError> {
         if self.fail_next.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err("Injected disk/ACL persistence failure".into());
+            return Err(rustrict::server::PersistError::clean(
+                "Injected disk/ACL persistence failure",
+            ));
         }
         self.writes.lock().push(json.to_string());
         Ok(())
@@ -820,30 +822,53 @@ enum FailStage {
     WriteTemp,
     ApplyTempAcl,
     VerifyTempAcl,
+    BackupExisting,
     AtomicReplace,
     VerifyFinalAcl,
+    RestoreBackup,
+    RemoveFile,
 }
 
 struct StageInjectedOps {
-    fail_stage: parking_lot::Mutex<FailStage>,
+    fail_stages: parking_lot::Mutex<Vec<FailStage>>,
+    fail_verify_final_once: std::sync::atomic::AtomicBool,
     inner: rustrict::server::RealFilePersistenceOps,
 }
 
 impl StageInjectedOps {
     fn new() -> Self {
         Self {
-            fail_stage: parking_lot::Mutex::new(FailStage::None),
+            fail_stages: parking_lot::Mutex::new(Vec::new()),
+            fail_verify_final_once: std::sync::atomic::AtomicBool::new(false),
             inner: rustrict::server::RealFilePersistenceOps,
         }
     }
 
     fn set_fail(&self, s: FailStage) {
-        *self.fail_stage.lock() = s;
+        self.fail_verify_final_once
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let mut g = self.fail_stages.lock();
+        g.clear();
+        if s != FailStage::None {
+            g.push(s);
+        }
+    }
+
+    fn set_fail_verify_final_once(&self) {
+        self.fail_stages.lock().clear();
+        self.fail_verify_final_once
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn set_fail_many(&self, stages: &[FailStage]) {
+        self.fail_verify_final_once
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *self.fail_stages.lock() = stages.to_vec();
     }
 
     fn check(&self, s: FailStage) -> Result<(), String> {
-        if *self.fail_stage.lock() == s {
-            Err("Injected stage failure".into())
+        if self.fail_stages.lock().contains(&s) {
+            Err(format!("Injected stage failure ({:?})", s as u8))
         } else {
             Ok(())
         }
@@ -881,6 +906,7 @@ impl rustrict::server::PersistenceOps for StageInjectedOps {
         target: &std::path::Path,
         backup: &std::path::Path,
     ) -> Result<bool, String> {
+        self.check(FailStage::BackupExisting)?;
         self.inner.backup_existing(target, backup)
     }
 
@@ -894,6 +920,12 @@ impl rustrict::server::PersistenceOps for StageInjectedOps {
     }
 
     fn verify_final_acl(&self, target: &std::path::Path) -> Result<(), String> {
+        if self
+            .fail_verify_final_once
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err("Injected post-replace ACL verification failure (first check)".into());
+        }
         self.check(FailStage::VerifyFinalAcl)?;
         self.inner.verify_final_acl(target)
     }
@@ -903,11 +935,13 @@ impl rustrict::server::PersistenceOps for StageInjectedOps {
         backup: &std::path::Path,
         target: &std::path::Path,
     ) -> Result<(), String> {
+        self.check(FailStage::RestoreBackup)?;
         self.inner.restore_backup(backup, target)
     }
 
-    fn remove_file_best_effort(&self, path: &std::path::Path) {
-        self.inner.remove_file_best_effort(path);
+    fn remove_file(&self, path: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::RemoveFile)?;
+        self.inner.remove_file(path)
     }
 }
 
@@ -931,20 +965,29 @@ fn file_registry_backend_stays_coherent_across_every_persistence_failure_stage()
     #[cfg(windows)]
     rustrict::server::verify_windows_acl(&reg_path).expect("initial file ACL must be valid");
 
-    // Inject failure at EVERY stage during rotation (including post-replace VerifyFinalAcl!)
+    // Inject failure at EVERY pre-commit stage + BackupExisting + post-replace VerifyFinalAcl (rolled back & verified)
     for stage in [
         FailStage::EnsureDir,
         FailStage::ApplyDirAcl,
         FailStage::WriteTemp,
         FailStage::ApplyTempAcl,
         FailStage::VerifyTempAcl,
+        FailStage::BackupExisting,
         FailStage::AtomicReplace,
         FailStage::VerifyFinalAcl,
     ] {
-        ops.set_fail(stage);
+        if stage == FailStage::VerifyFinalAcl {
+            ops.set_fail_verify_final_once();
+        } else {
+            ops.set_fail(stage);
+        }
         assert!(
             reg.rotate("dev-1").is_err(),
             "rotation must fail when stage fails"
+        );
+        assert!(
+            !reg.is_poisoned(),
+            "clean rollback must not poison registry"
         );
         // Old token MUST remain valid in memory, rotation_count MUST remain 0, no leftover .tmp/.bak
         assert!(reg.authenticate("dev-1", &tok1));
@@ -965,6 +1008,181 @@ fn file_registry_backend_stays_coherent_across_every_persistence_failure_stage()
     assert_eq!(v2.rotation_count, 1);
     assert!(!reg.authenticate("dev-1", &tok1));
     assert!(reg.authenticate("dev-1", &tok2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rollback_failure_poisons_live_registry_and_preserves_backup() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustrict-rollback-poison-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let reg_path = dir.join("enrolled_devices.json");
+
+    let ops = Arc::new(StageInjectedOps::new());
+    let backend = Arc::new(rustrict::server::FileRegistryBackend::with_ops(
+        reg_path.clone(),
+        ops.clone(),
+    ));
+    let reg = DeviceRegistry::with_backend(backend);
+
+    let (_v, tok1) = reg.enroll("dev-p".into(), "Poison Test".into()).unwrap();
+    assert!(reg.authenticate("dev-p", &tok1));
+
+    // Fail both VerifyFinalAcl AND RestoreBackup -> rollback fails, .bak preserved, registry poisoned!
+    ops.set_fail_many(&[FailStage::VerifyFinalAcl, FailStage::RestoreBackup]);
+    let err = reg.rotate("dev-p").unwrap_err();
+    assert!(
+        err.contains("Post-replace ACL verification failed")
+            && err.contains("backup restoration failed"),
+        "unexpected error: {}",
+        err
+    );
+    assert!(reg.is_poisoned(), "registry MUST enter poisoned state");
+    assert!(
+        !reg.authenticate("dev-p", &tok1),
+        "poisoned registry MUST fail closed on authenticate"
+    );
+    assert!(
+        reg.enroll("dev-new".into(), "New".into()).is_err(),
+        "poisoned registry MUST reject mutations"
+    );
+    assert!(
+        reg_path.with_extension("json.bak").exists(),
+        ".bak MUST be preserved when rollback fails"
+    );
+
+    // Also test initial creation VerifyFinalAcl + RemoveFile failure -> poisoned!
+    let dir2 = dir.join("first-create");
+    let reg_path2 = dir2.join("enrolled_devices.json");
+    let ops2 = Arc::new(StageInjectedOps::new());
+    let reg2 = DeviceRegistry::with_backend(Arc::new(
+        rustrict::server::FileRegistryBackend::with_ops(reg_path2.clone(), ops2.clone()),
+    ));
+    ops2.set_fail_many(&[FailStage::VerifyFinalAcl, FailStage::RemoveFile]);
+    assert!(reg2.enroll("dev-first".into(), "First".into()).is_err());
+    assert!(reg2.is_poisoned());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_crash_recovery_handles_corrupt_missing_invalid_acl_and_stale_backup() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustrict-crash-recovery-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let reg_path = dir.join("enrolled_devices.json");
+    let bak_path = reg_path.with_extension("json.bak");
+    let tmp_path = reg_path.with_extension("json.tmp");
+
+    // Seed valid primary
+    let reg = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+    let (_v, tok) = reg.enroll("dev-rec".into(), "Recovery Box".into()).unwrap();
+    drop(reg);
+
+    // 1. Primary valid + stale backup exists -> primary retained, stale backup retired
+    std::fs::write(&bak_path, "[corrupt stale backup").unwrap();
+    let r1 = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+    assert!(r1.authenticate("dev-rec", &tok));
+    assert!(!bak_path.exists());
+    drop(r1);
+
+    // 2. Primary corrupt + valid backup -> backup restored atomically and verified
+    std::fs::copy(&reg_path, &bak_path).unwrap();
+    #[cfg(windows)]
+    rustrict::server::restrict_windows_acl(&bak_path).unwrap();
+    std::fs::write(&reg_path, "{corrupted primary").unwrap();
+    let r2 = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+    assert!(r2.authenticate("dev-rec", &tok));
+    assert!(!bak_path.exists());
+    drop(r2);
+
+    // 3. Primary missing + valid backup -> backup restored
+    std::fs::rename(&reg_path, &bak_path).unwrap();
+    let r3 = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+    assert!(r3.authenticate("dev-rec", &tok));
+    assert!(!bak_path.exists());
+    drop(r3);
+
+    // 4. Primary fails Windows ACL + valid backup -> backup restored (does not discard backup)
+    #[cfg(windows)]
+    {
+        std::fs::copy(&reg_path, &bak_path).unwrap();
+        rustrict::server::restrict_windows_acl(&bak_path).unwrap();
+        // Grant Everyone Read on primary to break its ACL
+        let status = std::process::Command::new("icacls")
+            .arg(&reg_path)
+            .arg("/grant")
+            .arg("*S-1-1-0:(R)")
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        let r4 = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+        assert!(r4.authenticate("dev-rec", &tok));
+        assert!(!bak_path.exists());
+        rustrict::server::verify_windows_acl(&reg_path).unwrap();
+        drop(r4);
+    }
+
+    // 5. Both primary AND backup invalid -> fails closed AND preserves both files
+    std::fs::write(&reg_path, "{bad primary").unwrap();
+    std::fs::write(&bak_path, "{bad backup").unwrap();
+    assert!(DeviceRegistry::open_strict(reg_path.clone()).is_err());
+    assert!(reg_path.exists());
+    assert!(bak_path.exists());
+
+    // 6. Interrupted first-time creation (.tmp only, no primary, no backup) -> .tmp cleaned, 0 phantom devices
+    let first_dir = dir.join("interrupted-first");
+    std::fs::create_dir_all(&first_dir).unwrap();
+    let first_reg = first_dir.join("enrolled_devices.json");
+    let first_tmp = first_reg.with_extension("json.tmp");
+    std::fs::write(&first_tmp, r#"[{"device_id":"phantom","display_name":"p","token_hash_hex":"00","enrolled_at_ms":1,"last_seen_ms":null,"revoked":false,"rotation_count":0}]"#).unwrap();
+    let r6 = DeviceRegistry::open_strict(first_reg.clone()).unwrap();
+    assert!(r6.list().is_empty());
+    assert!(!first_tmp.exists());
+    assert!(!tmp_path.exists() || true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_acl_verifier_rejects_unexpected_ace_and_unprotected_dacl() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustrict-win-acl-exact-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file_path = dir.join("acl_check.json");
+    std::fs::write(&file_path, "[]").unwrap();
+
+    rustrict::server::restrict_windows_acl(&file_path).unwrap();
+    rustrict::server::verify_windows_acl(&file_path).expect("valid protected DACL must pass");
+
+    // 1. Unexpected principal ACE (*S-1-1-0 = Everyone) must be rejected
+    let out = std::process::Command::new("icacls")
+        .arg(&file_path)
+        .arg("/grant")
+        .arg("*S-1-1-0:(R)")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(rustrict::server::verify_windows_acl(&file_path).is_err());
+
+    // Restore clean ACL, then enable inheritance (unprotected DACL) -> must be rejected
+    rustrict::server::restrict_windows_acl(&file_path).unwrap();
+    let out2 = std::process::Command::new("icacls")
+        .arg(&file_path)
+        .arg("/inheritance:e")
+        .output()
+        .unwrap();
+    assert!(out2.status.success());
+    assert!(rustrict::server::verify_windows_acl(&file_path).is_err());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

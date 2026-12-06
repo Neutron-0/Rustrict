@@ -13,7 +13,7 @@ pub use device_registry::verify_windows_acl;
 pub use device_registry::{
     legacy_localappdata_registry_path, resolve_device_registry_path,
     resolve_device_registry_path_with, restrict_windows_acl, DeviceRegistry, EnrolledDeviceView,
-    FileRegistryBackend, PersistenceOps, RealFilePersistenceOps, RegistryBackend,
+    FileRegistryBackend, PersistError, PersistenceOps, RealFilePersistenceOps, RegistryBackend,
 };
 pub use event_bus::{EngineEvent, EventBus};
 pub use routes::{create_app, AppState, LabManager, StatusResponse, WsTicketStore};
