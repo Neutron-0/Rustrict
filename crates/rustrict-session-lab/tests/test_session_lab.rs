@@ -33,6 +33,9 @@ fn test_loopback_isolation_and_synthetic_token_guard() {
 async fn test_insecure_vs_hardened_lab_profiles() {
     let insecure = run_lab_simulation(LabProfile::Insecure).await.unwrap();
     assert_eq!(insecure.profile, LabProfile::Insecure);
+    assert_eq!(insecure.transport_scheme, "http");
+    assert!(!insecure.tls_handshake_verified);
+    assert!(!insecure.hsts_header_present);
     assert!(!insecure.replay_blocked_after_rotation);
     assert!(!insecure.replay_blocked_after_logout);
     assert!(!insecure.csrf_blocked_without_token);
@@ -40,6 +43,10 @@ async fn test_insecure_vs_hardened_lab_profiles() {
 
     let hardened = run_lab_simulation(LabProfile::Hardened).await.unwrap();
     assert_eq!(hardened.profile, LabProfile::Hardened);
+    assert_eq!(hardened.transport_scheme, "https");
+    assert!(hardened.target_url.starts_with("https://"));
+    assert!(hardened.tls_handshake_verified);
+    assert!(hardened.hsts_header_present);
     assert!(hardened.replay_blocked_after_rotation);
     assert!(hardened.replay_blocked_after_logout);
     assert!(hardened.csrf_blocked_without_token);

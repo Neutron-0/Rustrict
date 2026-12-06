@@ -363,7 +363,7 @@ fn test_09_mock_mode_cannot_be_misrepresented_as_physical_validation() {
     );
 
     // Outside router-lab mode, mock provider can be connected but is visibly marked as [SIMULATED]
-    let normal_cli = RustrictCli::new_for_testing();
+    let normal_cli = RustrictCli::new_for_testing_with_mock(true);
     let mock = Arc::new(MockRouterAdminProvider::new(Ipv4Addr::new(127, 0, 0, 1)));
     let _ = normal_cli
         .router_registry()

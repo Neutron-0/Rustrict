@@ -283,8 +283,19 @@ fn main() {
             Some(token),
             Some(standalone_engine),
         ));
+        let bind_ip: std::net::IpAddr = std::env::var("RUSTRICT_BIND_ADDR")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        let allow_remote = std::env::var("RUSTRICT_ALLOW_REMOTE")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let bind_cfg = rustrict::server::ControllerBindConfig {
+            bind_addr: std::net::SocketAddr::new(bind_ip, port),
+            allow_remote,
+        };
         rt.block_on(async {
-            if let Err(e) = rustrict::server::run_server(port, app_state).await {
+            if let Err(e) = rustrict::server::run_server_with_config(bind_cfg, app_state).await {
                 eprintln!("{} Server failure: {}", "[ERR]".bright_red().bold(), e);
             }
         });

@@ -57,6 +57,11 @@ pub struct AppState {
     pub device_registry: Arc<DeviceRegistry>,
     pub correlation: Arc<CorrelationEngine>,
     pub lab_manager: Arc<LabManager>,
+    /// Must be explicitly enabled ONLY for isolated local dev/tests without a token.
+    pub allow_insecure_dev_mode: bool,
+    /// Optional additional trusted CORS origins (loopback origins are always permitted).
+    pub trusted_origins: Vec<String>,
+    auth_rate_window: Arc<parking_lot::Mutex<(std::time::Instant, u32)>>,
 }
 
 impl AppState {
@@ -78,6 +83,24 @@ impl AppState {
             device_registry: Arc::new(DeviceRegistry::default()),
             correlation,
             lab_manager: Arc::new(LabManager::new()),
+            allow_insecure_dev_mode: false,
+            trusted_origins: Vec::new(),
+            auth_rate_window: Arc::new(parking_lot::Mutex::new((std::time::Instant::now(), 0))),
+        }
+    }
+
+    pub fn check_auth_rate_limit(&self) -> Result<(), StatusCode> {
+        let mut guard = self.auth_rate_window.lock();
+        let now = std::time::Instant::now();
+        if now.duration_since(guard.0) >= std::time::Duration::from_secs(60) {
+            *guard = (now, 1);
+            return Ok(());
+        }
+        guard.1 = guard.1.saturating_add(1);
+        if guard.1 > 120 {
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        } else {
+            Ok(())
         }
     }
 }
@@ -184,8 +207,11 @@ fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Resu
             Some(t) if constant_time_eq_str(t, expected) => Ok(()),
             _ => Err(StatusCode::UNAUTHORIZED),
         }
-    } else {
+    } else if state.allow_insecure_dev_mode {
         Ok(())
+    } else {
+        // Fail closed when no auth_token is configured and insecure dev mode is not opted in.
+        Err(StatusCode::UNAUTHORIZED)
     }
 }
 
@@ -230,6 +256,7 @@ pub async fn post_agent_telemetry(
     headers: axum::http::HeaderMap,
     Json(payload): Json<AgentTelemetryPayload>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth_rate_limit()?;
     verify_mutation_origin(&headers)?;
     if payload.device_id.is_empty()
         || payload.device_id.len() > 128
@@ -256,7 +283,6 @@ pub async fn post_agent_telemetry(
             dev_id == payload.device_id && state.device_registry.authenticate(dev_id, tok)
         }
         (None, Some(tok)) => {
-            // Only allow legacy shared token fallback if explicitly opted in by env var.
             let allow_legacy = std::env::var("RUSTRICT_ALLOW_LEGACY_SHARED_TOKEN")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false);
@@ -270,7 +296,7 @@ pub async fn post_agent_telemetry(
                 state.device_registry.authenticate(&payload.device_id, tok)
             }
         }
-        _ => state.auth_token.is_none() && state.device_registry.list().is_empty(),
+        _ => state.allow_insecure_dev_mode && state.auth_token.is_none(),
     };
 
     if !authenticated {
@@ -325,6 +351,7 @@ pub async fn post_enroll_device(
     headers: axum::http::HeaderMap,
     Json(req): Json<EnrollDeviceRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth_rate_limit()?;
     verify_bearer_auth(&state, &headers)?;
     verify_mutation_origin(&headers)?;
     match state
@@ -348,6 +375,7 @@ pub async fn post_rotate_device(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
+    state.check_auth_rate_limit()?;
     verify_bearer_auth(&state, &headers)?;
     verify_mutation_origin(&headers)?;
     match state.device_registry.rotate(&id) {
@@ -577,10 +605,14 @@ pub async fn post_router_snapshot(
 }
 
 pub fn create_app(state: Arc<AppState>) -> Router {
+    let trusted = state.trusted_origins.clone();
     let cors = CorsLayer::new()
         .allow_origin(tower_http::cors::AllowOrigin::predicate(
-            |origin: &axum::http::HeaderValue, _| {
-                origin.to_str().map(is_valid_local_origin).unwrap_or(false)
+            move |origin: &axum::http::HeaderValue, _| {
+                origin
+                    .to_str()
+                    .map(|s| is_valid_local_origin(s) || trusted.iter().any(|t| t == s))
+                    .unwrap_or(false)
             },
         ))
         .allow_methods([

@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -147,8 +147,11 @@ impl TlsSniDissector {
             return TlsParseResult::Malformed;
         }
         let mut cipher_suites = Vec::with_capacity(cipher_suites_len / 2);
-        for chunk in handshake[offset..offset + cipher_suites_len].chunks_exact(2) {
-            cipher_suites.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+        for chunk in handshake[offset..offset + cipher_suites_len]
+            .as_chunks::<2>()
+            .0
+        {
+            cipher_suites.push(u16::from_be_bytes(*chunk));
         }
         offset += cipher_suites_len;
 
@@ -244,8 +247,8 @@ impl TlsSniDissector {
                         if ext_data.len() >= 2 {
                             let list_len = u16::from_be_bytes([ext_data[0], ext_data[1]]) as usize;
                             let end = (2 + list_len).min(ext_data.len());
-                            for chunk in ext_data[2..end].chunks_exact(2) {
-                                elliptic_curves.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                            for chunk in ext_data[2..end].as_chunks::<2>().0 {
+                                elliptic_curves.push(u16::from_be_bytes(*chunk));
                             }
                         }
                     }
@@ -262,8 +265,8 @@ impl TlsSniDissector {
                         if !ext_data.is_empty() {
                             let list_len = ext_data[0] as usize;
                             let end = (1 + list_len).min(ext_data.len());
-                            for chunk in ext_data[1..end].chunks_exact(2) {
-                                supported_versions.push(u16::from_be_bytes([chunk[0], chunk[1]]));
+                            for chunk in ext_data[1..end].as_chunks::<2>().0 {
+                                supported_versions.push(u16::from_be_bytes(*chunk));
                             }
                         }
                     }
@@ -517,10 +520,10 @@ fn md5_hex(input: &[u8]) -> String {
 
     let (mut a0, mut b0, mut c0, mut d0) =
         (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in msg.chunks_exact(64) {
+    for chunk in msg.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
-        for (i, w) in chunk.chunks_exact(4).enumerate() {
-            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        for (i, w) in chunk.as_chunks::<4>().0.iter().enumerate() {
+            m[i] = u32::from_le_bytes(*w);
         }
         let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
         for i in 0..64 {
@@ -557,20 +560,76 @@ fn md5_hex(input: &[u8]) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TcpFlowId {
-    pub src_ip: Ipv4Addr,
+    pub src_ip: IpAddr,
     pub src_port: u16,
-    pub dst_ip: Ipv4Addr,
+    pub dst_ip: IpAddr,
     pub dst_port: u16,
 }
 
 #[derive(Debug)]
 struct PendingHandshakeBuffer {
-    buffer: Vec<u8>,
+    base_seq: Option<u32>,
+    /// Offset-keyed segments once `base_seq` is known.
+    segments: BTreeMap<u32, Vec<u8>>,
+    /// Raw-seq segments received before the initial `0x16` segment arrived (out-of-order).
+    early_segments: Vec<(u32, Vec<u8>)>,
+    total_bytes: usize,
+    sequential_cursor: u32,
     last_updated: Instant,
 }
 
-/// Bounded per-flow TCP ClientHello reassembler with memory/timeout limits
-/// and duplicate-event suppression.
+impl PendingHandshakeBuffer {
+    fn new(now: Instant) -> Self {
+        Self {
+            base_seq: None,
+            segments: BTreeMap::new(),
+            early_segments: Vec::new(),
+            total_bytes: 0,
+            sequential_cursor: 0,
+            last_updated: now,
+        }
+    }
+
+    fn promote_early(&mut self, base: u32, max_bytes: usize) -> bool {
+        let early = std::mem::take(&mut self.early_segments);
+        for (raw_seq, data) in early {
+            let rel = raw_seq.wrapping_sub(base);
+            if (rel as usize) >= max_bytes || (rel as usize) + data.len() > max_bytes {
+                return false;
+            }
+            self.segments.entry(rel).or_insert(data);
+        }
+        true
+    }
+
+    /// Reconstructs the contiguous gap-free prefix starting at offset 0.
+    /// Returns `Err(())` if conflicting overlapping bytes are detected.
+    fn assemble_contiguous(&self) -> Result<Vec<u8>, ()> {
+        let mut out = Vec::new();
+        for (&off, data) in &self.segments {
+            let off_usize = off as usize;
+            if off_usize > out.len() {
+                // Missing sequence range (gap): stop assembly here
+                break;
+            }
+            let overlap = out.len() - off_usize;
+            if overlap > 0 {
+                let cmp_len = overlap.min(data.len());
+                if out[off_usize..off_usize + cmp_len] != data[..cmp_len] {
+                    // Conflicting overlap: reject as ambiguous/malformed
+                    return Err(());
+                }
+            }
+            if data.len() > overlap {
+                out.extend_from_slice(&data[overlap..]);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Bounded, sequence-aware per-flow TCP ClientHello reassembler with memory/timeout limits,
+/// out-of-order & retransmission handling, overlap conflict detection, and duplicate-event suppression.
 pub struct TcpHandshakeReassembler {
     pending: HashMap<TcpFlowId, PendingHandshakeBuffer>,
     completed: HashMap<TcpFlowId, Instant>,
@@ -596,11 +655,31 @@ impl TcpHandshakeReassembler {
         self.pending.len()
     }
 
-    /// Feeds a TCP payload segment for a client->server flow and returns parsed ClientHello
-    /// metadata once complete (at most once per flow).
+    /// Convenience wrapper for sequential callers without explicit TCP sequence numbers.
     pub fn feed_segment(
         &mut self,
         flow: TcpFlowId,
+        tcp_payload: &[u8],
+        now: Instant,
+    ) -> Option<TlsClientHelloMetadata> {
+        let seq = self
+            .pending
+            .get(&flow)
+            .map(|p| p.sequential_cursor)
+            .unwrap_or(1);
+        let res = self.feed_segment_with_seq(flow, seq, tcp_payload, now);
+        if let Some(p) = self.pending.get_mut(&flow) {
+            p.sequential_cursor = seq.wrapping_add(tcp_payload.len() as u32);
+        }
+        res
+    }
+
+    /// Sequence-aware TCP segment ingestion for client->server flows.
+    /// Handles out-of-order delivery, duplicate retransmissions, missing gaps, and overlapping ambiguities.
+    pub fn feed_segment_with_seq(
+        &mut self,
+        flow: TcpFlowId,
+        seq: u32,
         tcp_payload: &[u8],
         now: Instant,
     ) -> Option<TlsClientHelloMetadata> {
@@ -614,7 +693,11 @@ impl TcpHandshakeReassembler {
         self.evict_expired(now);
 
         if !self.pending.contains_key(&flow) {
-            if tcp_payload[0] != 0x16 {
+            if tcp_payload.starts_with(b"GET ")
+                || tcp_payload.starts_with(b"POST ")
+                || tcp_payload.starts_with(b"HEAD ")
+                || tcp_payload.starts_with(b"HTTP/")
+            {
                 self.suppressed_non_tls.insert(flow);
                 if self.suppressed_non_tls.len() > self.max_flows * 2 {
                     self.suppressed_non_tls.clear();
@@ -631,25 +714,90 @@ impl TcpHandshakeReassembler {
                     self.pending.remove(&oldest_key);
                 }
             }
-            self.pending.insert(
-                flow,
-                PendingHandshakeBuffer {
-                    buffer: Vec::with_capacity(tcp_payload.len().min(self.max_bytes_per_flow)),
-                    last_updated: now,
-                },
-            );
+            self.pending.insert(flow, PendingHandshakeBuffer::new(now));
         }
 
         let entry = self.pending.get_mut(&flow)?;
         entry.last_updated = now;
-        if entry.buffer.len() + tcp_payload.len() > self.max_bytes_per_flow {
+
+        if entry.total_bytes + tcp_payload.len() > self.max_bytes_per_flow {
             self.pending.remove(&flow);
             self.suppressed_non_tls.insert(flow);
             return None;
         }
-        entry.buffer.extend_from_slice(tcp_payload);
 
-        match TlsSniDissector::parse_tls_record(&entry.buffer) {
+        let looks_like_tls_handshake_start = tcp_payload.len() >= 3
+            && tcp_payload[0] == 0x16
+            && matches!(
+                u16::from_be_bytes([tcp_payload[1], tcp_payload[2]]),
+                0x0300..=0x0304
+            );
+
+        if entry.base_seq.is_none() {
+            if looks_like_tls_handshake_start {
+                entry.base_seq = Some(seq);
+                entry.sequential_cursor = seq;
+                if !entry.promote_early(seq, self.max_bytes_per_flow) {
+                    self.pending.remove(&flow);
+                    self.suppressed_non_tls.insert(flow);
+                    return None;
+                }
+            } else {
+                // Might be an out-of-order segment arriving before segment 1; buffer boundedly.
+                if entry.early_segments.len() >= 4 {
+                    self.pending.remove(&flow);
+                    self.suppressed_non_tls.insert(flow);
+                    return None;
+                }
+                entry.total_bytes += tcp_payload.len();
+                entry.early_segments.push((seq, tcp_payload.to_vec()));
+                return None;
+            }
+        }
+
+        let base = entry.base_seq?;
+        let rel_off = seq.wrapping_sub(base) as usize;
+        if rel_off >= self.max_bytes_per_flow
+            || rel_off + tcp_payload.len() > self.max_bytes_per_flow
+        {
+            self.pending.remove(&flow);
+            self.suppressed_non_tls.insert(flow);
+            return None;
+        }
+
+        let rel_u32 = rel_off as u32;
+        if let Some(existing) = entry.segments.get(&rel_u32) {
+            if existing.as_slice() == tcp_payload {
+                // Exact duplicate retransmission: ignore idempotently
+                return None;
+            } else if existing.len() >= tcp_payload.len() {
+                if &existing[..tcp_payload.len()] == tcp_payload {
+                    return None;
+                }
+                // Conflicting retransmission at same offset
+                self.pending.remove(&flow);
+                self.suppressed_non_tls.insert(flow);
+                return None;
+            }
+        }
+
+        entry.total_bytes += tcp_payload.len();
+        entry.segments.insert(rel_u32, tcp_payload.to_vec());
+
+        let assembled = match entry.assemble_contiguous() {
+            Ok(buf) => buf,
+            Err(()) => {
+                self.pending.remove(&flow);
+                self.suppressed_non_tls.insert(flow);
+                return None;
+            }
+        };
+
+        if assembled.is_empty() || assembled[0] != 0x16 {
+            return None;
+        }
+
+        match TlsSniDissector::parse_tls_record(&assembled) {
             TlsParseResult::Parsed(meta) => {
                 self.pending.remove(&flow);
                 self.completed.insert(flow, now);

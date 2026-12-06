@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,9 +19,9 @@ use crate::server::event_bus::{
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ConnectionTupleKey {
-    pub managed_ip: Ipv4Addr,
+    pub managed_ip: IpAddr,
     pub managed_port: u16,
-    pub remote_ip: Ipv4Addr,
+    pub remote_ip: IpAddr,
     pub remote_port: u16,
     pub protocol: u8,
 }
@@ -85,13 +85,13 @@ struct InnerState {
     flows: HashMap<ConnectionTupleKey, CorrelatedFlowState>,
     flow_order: VecDeque<ConnectionTupleKey>,
     /// Maps `(managed_ip, resolved_remote_ip)` -> `(qname, cnames, ts_ms)`
-    dns_ip_cache: HashMap<(Ipv4Addr, Ipv4Addr), (String, Vec<String>, u64)>,
-    /// Maps `managed_ip` -> most recent `qname` (when exact A record wasn't seen)
-    last_dns_by_host: HashMap<Ipv4Addr, (String, u64)>,
+    dns_ip_cache: HashMap<(IpAddr, IpAddr), (String, Vec<String>, u64)>,
+    /// Maps `managed_ip` -> most recent `qname` (when exact A/AAAA record wasn't seen)
+    last_dns_by_host: HashMap<IpAddr, (String, u64)>,
     /// Maps `(local_ip, local_port, remote_ip, remote_port, proto)` -> endpoint socket record
     endpoint_sockets: HashMap<ConnectionTupleKey, (EndpointSocketRecord, String, u64)>,
     /// Maps `managed_ip` -> enrolled `device_id`
-    ip_to_device_id: HashMap<Ipv4Addr, String>,
+    ip_to_device_id: HashMap<IpAddr, String>,
     /// Maps `device_id` -> latest endpoint process telemetry
     device_telemetry: HashMap<String, AgentProcessTelemetryPayload>,
     /// Recent unified events (bounded)
@@ -163,7 +163,7 @@ impl CorrelationEngine {
         true
     }
 
-    fn resolve_device_id(inner: &InnerState, ip: Ipv4Addr) -> String {
+    fn resolve_device_id(inner: &InnerState, ip: IpAddr) -> String {
         inner
             .ip_to_device_id
             .get(&ip)
@@ -171,12 +171,7 @@ impl CorrelationEngine {
             .unwrap_or_else(|| format!("ip:{}", ip))
     }
 
-    pub fn record_dns(
-        &self,
-        managed_ip: Ipv4Addr,
-        obs: &DnsObservation,
-        encrypted_transport: bool,
-    ) {
+    pub fn record_dns(&self, managed_ip: IpAddr, obs: &DnsObservation, encrypted_transport: bool) {
         let ts = now_ms();
         let mut inner = self.inner.write();
         let device_id = Self::resolve_device_id(&inner, managed_ip);
@@ -185,8 +180,8 @@ impl CorrelationEngine {
         let mut cnames = Vec::new();
         for ans in &obs.answers {
             match ans.rtype {
-                1 => {
-                    if let Ok(ip) = ans.rdata.parse::<Ipv4Addr>() {
+                1 | 28 => {
+                    if let Ok(ip) = ans.rdata.parse::<IpAddr>() {
                         resolved_ips.push(ans.rdata.clone());
                         if inner.dns_ip_cache.len() >= self.config.max_dns_cache {
                             inner.dns_ip_cache.clear();
@@ -197,13 +192,12 @@ impl CorrelationEngine {
                     }
                 }
                 5 => cnames.push(ans.rdata.clone()),
-                28 => resolved_ips.push(ans.rdata.clone()),
                 _ => {}
             }
         }
         if !cnames.is_empty() {
             for ip_str in &resolved_ips {
-                if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
                     inner
                         .dns_ip_cache
                         .insert((managed_ip, ip), (obs.qname.clone(), cnames.clone(), ts));
@@ -368,17 +362,25 @@ impl CorrelationEngine {
         let ts = now_ms();
         let mut inner = self.inner.write();
 
+        // Expire stale endpoint socket mappings older than 120s so PID reuse does not misattribute flows
+        inner
+            .endpoint_sockets
+            .retain(|_, (_, _, mapped_ts)| ts.saturating_sub(*mapped_ts) <= 120_000);
+
         for ip_str in &payload.device_ips {
-            if let Ok(ip) = ip_str.parse::<Ipv4Addr>() {
+            if let Ok(ip) = ip_str.parse::<IpAddr>() {
                 inner.ip_to_device_id.insert(ip, payload.device_id.clone());
             }
         }
 
         for sock in &payload.sockets {
             if let (Ok(local_ip), Ok(remote_ip)) = (
-                sock.local_ip.parse::<Ipv4Addr>(),
-                sock.remote_ip.parse::<Ipv4Addr>(),
+                sock.local_ip.parse::<IpAddr>(),
+                sock.remote_ip.parse::<IpAddr>(),
             ) {
+                if remote_ip.is_unspecified() || sock.remote_port == 0 {
+                    continue;
+                }
                 let proto = if sock.protocol.eq_ignore_ascii_case("udp") {
                     17
                 } else {
@@ -407,7 +409,7 @@ impl CorrelationEngine {
             if let Some(first_ip) = payload
                 .device_ips
                 .iter()
-                .find_map(|s| s.parse::<Ipv4Addr>().ok())
+                .find_map(|s| s.parse::<IpAddr>().ok())
             {
                 inner
                     .last_dns_by_host
@@ -520,7 +522,10 @@ impl CorrelationEngine {
 
         if should_classify {
             let classification = self.classifier.classify(&ClassificationInput {
-                dst_ip: Some(tuple.remote_ip),
+                dst_ip: match tuple.remote_ip {
+                    IpAddr::V4(v4) => Some(v4),
+                    IpAddr::V6(_) => None,
+                },
                 dst_port: tuple.remote_port,
                 protocol: tuple.protocol,
                 dns_qname: entry.domain.clone(),

@@ -1,38 +1,47 @@
 # Rustrict — Advanced Network Intelligence, Endpoint Correlation & Session Security Lab
 
-## 1. Gateway `Inspect` Policy (Tier A)
+## 1. Gateway `Inspect` Policy (Tier A, IPv4 + IPv6)
 
-Rustrict separates traffic observation from bandwidth shaping/blocking:
-
-- `inspect <id|ip|all>` enrolls explicitly authorized in-scope devices into WinDivert `NETWORK_FORWARD` inspection without applying a bandwidth cap or dropping packets.
-- `uninspect <id|ip|all>` removes the device from the inspection filter while preserving any active `limit` or `block` rules.
-- When no `rules`, `fault_profiles`, or `inspected_hosts` remain, WinDivert closes (`build_target_filter(&[]) == "false"`).
-- Packet forwarding never blocks on protocol dissection: incoming IPv4 packets are handed off via non-blocking `try_enqueue` to a bounded `InspectionPipeline` (`2048`-packet `sync_channel` with `catch_unwind` panic recovery and saturation drop counters).
+- `inspect <id|ip|all>` enrolls explicitly authorized in-scope IPv4 devices (`TrafficLimiter::inspect`) and IPv6 addresses (`TrafficLimiter::inspect_v6`) into WinDivert `NETWORK_FORWARD` inspection without applying a bandwidth cap or dropping packets.
+- `uninspect <id|ip|all>` / `uninspect_v6` removes the device from the inspection filter while preserving any active `limit` or `block` rules.
+- When no `rules`, `fault_profiles`, or `inspected_hosts`/`inspected_v6_hosts` remain, WinDivert closes (`build_target_filter_dual(&[], &[]) == "false"`).
+- Packet forwarding never blocks on protocol dissection: incoming IPv4 and IPv6 packets are handed off via non-blocking `try_enqueue` to a bounded `InspectionPipeline` (`2048`-packet `sync_channel` with `catch_unwind` panic recovery and queue-full drop counters).
+- **IPv6 Support**: Parses 40-byte IPv6 headers, walks extension headers (`0`, `43`, `44`, `51`, `60`), skips L4 parsing on non-initial/incomplete IPv6 fragments, and feeds IPv6 TCP/UDP/DNS/TLS/QUIC metadata into `CorrelationEngine`. (IPv6 bandwidth shaping/throttling remains unsupported; IPv6 packets are forwarded unchanged.)
 
 ## 2. Gateway Protocol Intelligence & Honest Limitations
 
 - **DNS (`src/monitor/dns_dissector.rs`)**: Parses UDP/53 queries and responses (RFC 1035 compressed labels with loop guard, A/AAAA/CNAME records). Encrypted DNS (DoH/DoT) cannot be decrypted at the gateway and is reported as `Encrypted`.
-- **TLS (`src/monitor/tls_sni.rs`)**: Reassembles fragmented TCP ClientHellos (`TcpHandshakeReassembler`, bounded per-flow memory and idle timeout, duplicate-event suppression), extracts SNI, ALPN, `supported_versions`, ECH presence (`SniStatus::EncryptedEch`), JA3, and JA4.
+- **TLS (`src/monitor/tls_sni.rs`)**: Sequence-aware `TcpHandshakeReassembler` handles out-of-order segments, duplicate retransmissions, missing-segment gaps, overlapping-byte conflicts, bounded per-flow memory/timeout limits, and duplicate suppression. Extracts SNI, ALPN, `supported_versions`, ECH presence (`SniStatus::EncryptedEch`), JA3, and JA4.
 - **QUIC (`src/monitor/quic.rs`)**: Decrypts RFC 9001 QUIC v1 (`0x00000001`) Initial CRYPTO frames to extract ClientHello SNI, ALPN (`h3`), and `q13d...` JA4 fingerprints. Unsupported QUIC versions are reported honestly as `UnsupportedVersion` without fabricating SNI.
 - **App Classifier (`src/monitor/app_classifier.rs`)**: Correlates DNS, SNI, ALPN, JA4, optional ASN/endpoint process, and flow patterns with explicit `ConfidenceLevel` (`High` / `Medium` / `Low` / `Unknown`) and supporting evidence. Never infers private messages, prompts, or passwords.
 
-## 3. Authorized Endpoint Agent (`crates/rustrict-agent`)
+## 3. Authorized Endpoint Agent (`crates/rustrict-agent`) & Fail-Closed Controller
 
-- **Process-to-Socket Attribution**: Uses Windows IP Helper APIs (`GetExtendedTcpTable`, `GetExtendedUdpTable`, `GetIpAddrTable`) and `QueryFullProcessImageNameW`. Protected/exited PIDs are reported honestly via `attribution_warnings`.
-- **Windows DNS Client ETW**: Subscribes to `Microsoft-Windows-DNS-Client` (`{1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}`) when elevated, surfacing OS-observed DNS lookups even when DoH is active (without claiming to decrypt DoH wire packets).
-- **Per-Device Enrollment**: Replaced shared-secret trust with per-device tokens (`POST /api/devices/enroll`, `/rotate`, `/revoke`), SHA-256 hashed server-side (`DeviceRegistry`) and DPAPI-protected (`CryptProtectData`) client-side (`rustrict-agent --enroll <id> <token>`).
-- **Privacy Controls**: `RUSTRICT_COLLECT_APP_ACTIVITY=0` disables process/socket/ETW collection. Form contents, clipboard, cookies, and passwords are never collected.
+- **Process-to-Socket Attribution (`process_sockets.rs`)**: Windows IP Helper (`GetExtendedTcpTable` / `GetExtendedUdpTable` for both `AF_INET` and `AF_INET6`, `GetIpAddrTable`, `QueryFullProcessImageNameW`).
+  - TCP connections (IPv4 & IPv6) are marked `Attributed` with verified remote endpoints.
+  - UDP sockets from `GetExtendedUdpTable` expose local bindings only and are honestly marked `LocalBindingOnly` without fabricating remote addresses.
+- **Windows DNS Client ETW (`dns_etw.rs`)**: Event-specific decoder for `Microsoft-Windows-DNS-Client` (`3006`, `3008`, `3010`, `3020`) using per-instance ETW context. Reports `RequiresElevation` honestly when not elevated.
+- **Per-Device Auth & Remote Controller (`device_registry.rs`, `server/mod.rs`, `server/routes.rs`)**:
+  - Loopback bind (`127.0.0.1`) is the default; non-loopback binds require `RUSTRICT_ALLOW_REMOTE=1` (`allow_remote: true`) AND mandatory operator `auth_token` (HTTPS reverse proxy required outside loopback).
+  - Server fails closed (`401 Unauthorized`) whenever `auth_token` is absent unless `allow_insecure_dev_mode` is explicitly enabled in local dev/test code.
+  - Agent credentials are stored DPAPI-encrypted (`CryptProtectData`) with restricted NTFS ACLs (`icacls`) and transmitted via `X-Rustrict-Device-Id` + per-device Bearer token.
 
 ## 4. Session Security Research Lab (`crates/rustrict-session-lab`)
 
 - Isolated loopback-only by default (`validate_bind_scope` rejects non-loopback unless `allow_lab_network=true`).
-- Strictly accepts only `RUSTRICT_LAB_*` synthetic tokens and never connects to third-party services.
-- Disabled until explicitly triggered via `POST /api/lab/run` (`Insecure` vs `Hardened` profile) and stopped via `POST /api/lab/stop`.
+- **Real HTTPS in Hardened Profile**: Generates an ephemeral ECDSA P-256 X.509 v3 certificate (`tls_cert.rs`) and serves Axum over `tokio-rustls` (`https://127.0.0.1:<port>`), validated by `reqwest` with strict root-certificate pinning (no `danger_accept_invalid_certs`).
+- Strictly accepts only `RUSTRICT_LAB_*` synthetic tokens and distinguishes server `Strict-Transport-Security` header presence from browser-level HSTS enforcement.
 
-## 5. Phase 7 — Future TLS Proxy Extension Point (Not Implemented)
+## 5. Capability Matrix
 
-A general TLS interception proxy is **explicitly deferred** and **not implemented** in this milestone. A future isolated laboratory-only integration would require:
-
-1. **Explicit Opt-In Scope**: A per-device `LabTlsInspect` flag restricted to managed test devices with an operator-installed Lab Root CA—never global LAN interception.
-2. **WinDivert Redirection**: `WINDIVERT_LAYER_NETWORK_FORWARD` / `LOCAL_REDIRECT` forwarding TCP/443 for enrolled test IPs into a `tokio-rustls` + `rcgen` proxy module (`src/proxy/`).
-3. **Compatibility & Hard Limitations**: Mobile/desktop apps with Certificate Pinning, mTLS, or E2EE (e.g., Instagram E2EE DMs) will still fail or remain opaque at the transport boundary.
+| Capability | Implemented | Unit Tested | Windows Verified | Physical 2nd Device | Notes / Limitations |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Gateway `Inspect` (IPv4 + IPv6) | Yes | Yes | Yes (dry-run + driver API) | Unverified | IPv6 is inspection-only (no bandwidth shaping) |
+| Bounded Async `InspectionPipeline` | Yes | Yes | Yes | Unverified | Drops inspection copies on burst saturation; forwarding never blocks |
+| Sequence-Aware TCP ClientHello + JA3/JA4 + ECH | Yes | Yes | Yes | Unverified | ECH hides real SNI (`EncryptedEch`) |
+| QUIC v1 Initial SNI/ALPN | Yes | Yes | Yes | Unverified | Non-v1 QUIC reported as `UnsupportedVersion` |
+| Windows IPv4/IPv6 TCP Process Attribution | Yes | Yes | Yes | N/A (local host) | Protected system PIDs reported in `attribution_warnings` |
+| Windows UDP Process Attribution | Partial (`LocalBindingOnly`) | Yes | Yes | N/A | Remote UDP endpoints not fabricated |
+| Windows DNS Client ETW | Yes | Yes | Yes (non-elevated fallback + schema) | N/A | Requires Administrator / Performance Log Users for live ETW |
+| Session Security Lab (Real HTTPS + Replay) | Yes | Yes | Yes | N/A | Loopback-only synthetic `RUSTRICT_LAB_*` tokens |
+| General TLS Decryption Proxy (Phase 7) | **Deferred** | No | No | No | Explicitly excluded from this milestone |

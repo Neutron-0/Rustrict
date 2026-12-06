@@ -202,9 +202,9 @@ fn test_tls_sni_alpn_ja3_ja4_and_fragmented_reassembly() {
     // Fragmented TCP reassembly + duplicate suppression
     let mut reassembler = TcpHandshakeReassembler::new(32, 4096, Duration::from_secs(5));
     let flow = TcpFlowId {
-        src_ip: Ipv4Addr::new(192, 168, 1, 50),
+        src_ip: std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
         src_port: 51000,
-        dst_ip: Ipv4Addr::new(104, 18, 32, 47),
+        dst_ip: std::net::IpAddr::V4(Ipv4Addr::new(104, 18, 32, 47)),
         dst_port: 443,
     };
     let now = Instant::now();
@@ -284,9 +284,9 @@ fn test_app_classifier_and_correlation_engine() {
     let bus = EventBus::new(32);
     let corr = CorrelationEngine::new(Default::default(), Some(bus));
     let tuple = ConnectionTupleKey {
-        managed_ip: Ipv4Addr::new(192, 168, 1, 50),
+        managed_ip: std::net::IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
         managed_port: 55123,
-        remote_ip: Ipv4Addr::new(157, 240, 22, 174),
+        remote_ip: std::net::IpAddr::V4(Ipv4Addr::new(157, 240, 22, 174)),
         remote_port: 443,
         protocol: 6,
     };
@@ -338,4 +338,127 @@ async fn test_device_registry_and_lab_api_endpoints() {
         lab_resp["report"]["passed_checks"],
         lab_resp["report"]["total_checks"]
     );
+}
+
+#[test]
+fn test_sequence_aware_tcp_reassembly_ooo_retransmit_gap_overlap_and_timeout() {
+    let hs = build_client_hello_handshake(Some("instagram.com"), Some(&["h2"]), false);
+    let rec = wrap_tls_record(&hs);
+    let mid = rec.len() / 2;
+
+    let mut reassembler = TcpHandshakeReassembler::new(16, 4096, Duration::from_secs(5));
+    let flow = TcpFlowId {
+        src_ip: "192.168.1.50".parse().unwrap(),
+        src_port: 52000,
+        dst_ip: "157.240.22.174".parse().unwrap(),
+        dst_port: 443,
+    };
+    let now = Instant::now();
+    assert!(reassembler
+        .feed_segment_with_seq(flow, 1000 + mid as u32, &rec[mid..], now)
+        .is_none());
+    let meta = reassembler
+        .feed_segment_with_seq(flow, 1000, &rec[..mid], now)
+        .expect("Out-of-order segments should reassemble cleanly");
+    assert_eq!(meta.sni.as_deref(), Some("instagram.com"));
+    assert!(reassembler
+        .feed_segment_with_seq(flow, 1000, &rec[..mid], now)
+        .is_none());
+
+    let flow_gap = TcpFlowId {
+        src_port: 52001,
+        ..flow
+    };
+    assert!(reassembler
+        .feed_segment_with_seq(flow_gap, 2000, &rec[..10], now)
+        .is_none());
+    assert!(reassembler
+        .feed_segment_with_seq(flow_gap, 2020, &rec[20..], now)
+        .is_none());
+
+    let flow_overlap = TcpFlowId {
+        src_port: 52002,
+        ..flow
+    };
+    assert!(reassembler
+        .feed_segment_with_seq(flow_overlap, 3000, &rec[..20], now)
+        .is_none());
+    let mut conflicting = rec[10..30].to_vec();
+    conflicting[0] ^= 0xff;
+    assert!(reassembler
+        .feed_segment_with_seq(flow_overlap, 3010, &conflicting, now)
+        .is_none());
+
+    let flow_timeout = TcpFlowId {
+        src_port: 52003,
+        ..flow
+    };
+    assert!(reassembler
+        .feed_segment_with_seq(flow_timeout, 4000, &rec[..10], now)
+        .is_none());
+    assert_eq!(reassembler.active_pending_flows(), 2);
+    let later = now + Duration::from_secs(10);
+    let _ = reassembler.feed_segment_with_seq(
+        TcpFlowId {
+            src_port: 52004,
+            ..flow
+        },
+        5000,
+        b"GET / HTTP/1.1\r\n",
+        later,
+    );
+    assert_eq!(reassembler.active_pending_flows(), 0);
+}
+
+#[test]
+fn test_ipv6_inspect_filter_and_packet_parsing_with_extension_headers() {
+    use rustrict::limiter::divert::build_target_filter_dual;
+    use std::net::Ipv6Addr;
+
+    let limiter = TrafficLimiter::new();
+    limiter.set_dry_run_for_testing(true);
+    let v6: Ipv6Addr = "2001:db8::50".parse().unwrap();
+    limiter.inspect_v6(v6).unwrap();
+
+    let filter = LAST_OPENED_FILTER.lock().clone().unwrap();
+    assert!(filter.contains("ipv6.SrcAddr == 2001:db8::50"));
+    assert_eq!(build_target_filter_dual(&[], &[]), "false");
+
+    let hs = build_client_hello_handshake(Some("www.youtube.com"), Some(&["h2"]), false);
+    let rec = wrap_tls_record(&hs);
+    let tcp_len = 20 + rec.len();
+    let hbh_len = 8usize;
+    let payload_len = (hbh_len + tcp_len) as u16;
+
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(&payload_len.to_be_bytes());
+    pkt.push(0);
+    pkt.push(64);
+    pkt.extend_from_slice(&v6.octets());
+    pkt.extend_from_slice(
+        &"2607:f8b0:4005:80b::200e"
+            .parse::<Ipv6Addr>()
+            .unwrap()
+            .octets(),
+    );
+    pkt.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+    pkt.extend_from_slice(&55000u16.to_be_bytes());
+    pkt.extend_from_slice(&443u16.to_be_bytes());
+    pkt.extend_from_slice(&1u32.to_be_bytes());
+    pkt.extend_from_slice(&0u32.to_be_bytes());
+    pkt.push(0x50);
+    pkt.push(0x18);
+    pkt.extend_from_slice(&65535u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&0u16.to_be_bytes());
+    pkt.extend_from_slice(&rec);
+
+    limiter.observe_packet(&pkt);
+    let snap = limiter.correlation_engine().unwrap().snapshot();
+    assert_eq!(snap.flows.len(), 1);
+    assert_eq!(snap.flows[0].tls_sni.as_deref(), Some("www.youtube.com"));
+
+    limiter.uninspect_v6(&v6);
+    assert_eq!(LAST_OPENED_FILTER.lock().clone().unwrap(), "false");
 }

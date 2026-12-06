@@ -89,10 +89,31 @@ fn test_windows_socket_attribution_etw_parser_and_dpapi_credentials() {
     assert_eq!(obs.query_type, 28);
     assert_eq!(obs.process_id, Some(4321));
 
-    // Start/stop ETW monitor cleanly regardless of elevation
-    let mon = DnsEtwMonitor::start();
-    let _ = mon.status();
-    mon.stop();
+    // Event ID 3010 carries QueryName + DnsServerIpAddress (no QueryType field)
+    let mut data_3010: Vec<u8> = "youtube.com\0"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    data_3010.extend_from_slice(
+        &"1.1.1.1\0"
+            .encode_utf16()
+            .flat_map(|u| u.to_le_bytes())
+            .collect::<Vec<u8>>(),
+    );
+    let obs_3010 = parse_dns_etw_user_data(3010, 100, &data_3010).expect("Should parse 3010");
+    assert_eq!(obs_3010.qname, "youtube.com");
+    assert_eq!(obs_3010.query_type, 0);
+
+    // Malformed / unsupported event ID rejected cleanly
+    assert!(parse_dns_etw_user_data(9999, 100, &user_data).is_none());
+    assert!(parse_dns_etw_user_data(3008, 100, &[0, 0]).is_none());
+
+    // Repeated start + immediate stop cycles must never deadlock
+    for _ in 0..2 {
+        let mon = DnsEtwMonitor::start();
+        let _ = mon.status();
+        mon.stop();
+    }
 
     // DPAPI credential round-trip
     let tmp_path = std::env::temp_dir().join("rustrict_agent_test_creds.bin");

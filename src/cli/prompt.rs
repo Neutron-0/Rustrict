@@ -587,6 +587,10 @@ impl RustrictCli {
     }
 
     pub fn new_for_testing() -> Self {
+        Self::new_for_testing_with_mock(false)
+    }
+
+    pub fn new_for_testing_with_mock(allow_mock: bool) -> Self {
         let iface = NetworkInterface {
             name: "test_iface".into(),
             description: "Loopback Test Interface".into(),
@@ -612,9 +616,13 @@ impl RustrictCli {
         if let Ok(local_cidr) = Ipv4Cidr::new(iface.ip, prefix) {
             scope.add_cidr_direct(local_cidr);
         }
-        let router_registry = Arc::new(RouterRegistry::new(iface.gateway));
+        let router_registry = Arc::new(RouterRegistry::with_mock_policy(iface.gateway, allow_mock));
         router_registry.set_controller_ip(iface.ip);
-        let policy_engine = Arc::new(PolicyExecutionEngine::new(router_registry.clone()));
+        let policy_store = Arc::new(crate::gateway::admin::PolicyStore::in_memory());
+        let policy_engine = Arc::new(PolicyExecutionEngine::with_store(
+            router_registry.clone(),
+            policy_store,
+        ));
         let admin_provider = policy_engine.clone() as Arc<dyn RouterAdminProvider>;
 
         println!(

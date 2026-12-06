@@ -16,6 +16,8 @@ pub struct LabRunReport {
     pub profile: LabProfile,
     pub target_url: String,
     pub transport_scheme: String,
+    pub tls_handshake_verified: bool,
+    pub hsts_header_present: bool,
     pub lifecycle: Vec<LabLifecycleEvent>,
     pub findings: Vec<LabFinding>,
     pub replay_blocked_after_rotation: bool,
@@ -43,19 +45,27 @@ pub async fn run_lab_simulation(profile: LabProfile) -> Result<LabRunReport, Str
     let target = start_synthetic_target(profile, LabBindConfig::default()).await?;
     let base_url = target.base_url();
     let transport_scheme = target.effective_scheme().to_string();
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let tls_handshake_verified = transport_scheme == "https";
+
+    let mut builder = reqwest::Client::builder().no_proxy();
+    if let Some(cert_der) = target.cert_der() {
+        let cert = reqwest::Certificate::from_der(cert_der)
+            .map_err(|e| format!("Failed to parse lab root cert: {}", e))?;
+        builder = builder.add_root_certificate(cert);
+    }
+    let client = builder.build().map_err(|e| e.to_string())?;
 
     let mut lifecycle = Vec::new();
 
-    // 1. Login -> obtain synthetic cookie
+    // 1. Login -> obtain synthetic cookie (over verified HTTPS for Hardened)
     let login_resp = client
         .post(format!("{}/auth/login", base_url))
         .send()
         .await
         .map_err(|e| e.to_string())?;
+    let hsts_header_present = login_resp
+        .headers()
+        .contains_key("strict-transport-security");
     let set_cookie = login_resp
         .headers()
         .get("set-cookie")
@@ -174,6 +184,8 @@ pub async fn run_lab_simulation(profile: LabProfile) -> Result<LabRunReport, Str
 
     let findings = audit_lab_interaction(&LabAuditInput {
         transport_scheme: transport_scheme.clone(),
+        tls_handshake_verified,
+        hsts_header_present,
         set_cookie_header: set_cookie,
         response_body: login_body,
         rotation_invalidated_old: replay_blocked_after_rotation,
@@ -200,6 +212,8 @@ pub async fn run_lab_simulation(profile: LabProfile) -> Result<LabRunReport, Str
         profile,
         target_url: base_url,
         transport_scheme,
+        tls_handshake_verified,
+        hsts_header_present,
         lifecycle,
         findings,
         replay_blocked_after_rotation,

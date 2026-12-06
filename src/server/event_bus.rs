@@ -11,6 +11,7 @@ pub enum ObservationStatus {
     Encrypted,
     Unsupported,
     Unavailable,
+    Unattributed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,14 +88,20 @@ pub struct AppActivityDetectedPayload {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointSocketRecord {
     pub protocol: String,
+    #[serde(default)]
+    pub ip_family: String,
     pub local_ip: String,
     pub local_port: u16,
+    #[serde(default)]
     pub remote_ip: String,
+    #[serde(default)]
     pub remote_port: u16,
     pub state: String,
     pub pid: u32,
     pub process_name: Option<String>,
     pub executable_path: Option<String>,
+    #[serde(default)]
+    pub attribution_status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

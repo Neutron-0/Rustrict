@@ -22,6 +22,8 @@ pub struct LabFinding {
 #[derive(Debug, Clone, Default)]
 pub struct LabAuditInput {
     pub transport_scheme: String,
+    pub tls_handshake_verified: bool,
+    pub hsts_header_present: bool,
     pub set_cookie_header: Option<String>,
     pub response_body: String,
     pub rotation_invalidated_old: bool,
@@ -52,30 +54,54 @@ pub fn audit_lab_interaction(input: &LabAuditInput) -> Vec<LabFinding> {
     let cookie = input.set_cookie_header.as_deref().unwrap_or("");
     let cookie_lower = cookie.to_ascii_lowercase();
 
-    // 1. Transport & Secure attribute
+    // 1. Transport, real TLS handshake & Secure attribute
     let has_secure = cookie_lower.split(';').any(|p| p.trim() == "secure");
-    if input.transport_scheme.eq_ignore_ascii_case("http") || !has_secure {
+    if !input.transport_scheme.eq_ignore_ascii_case("https")
+        || !input.tls_handshake_verified
+        || !has_secure
+    {
         findings.push(LabFinding {
             id: "LAB-COOKIE-SECURE".into(),
             severity: LabSeverity::High,
             title: "Missing Secure Attribute / Plaintext Transport".into(),
             detail: redact_synthetic_tokens(&format!(
-                "Transport scheme '{}' and Set-Cookie '{}' do not enforce HTTPS + Secure.",
-                input.transport_scheme, cookie
+                "Transport '{}' (tls_verified={}) and Set-Cookie '{}' do not enforce HTTPS + Secure.",
+                input.transport_scheme, input.tls_handshake_verified, cookie
             )),
-            recommendation: "Serve sessions exclusively over HTTPS with HSTS and set the Secure cookie attribute.".into(),
+            recommendation: "Serve sessions exclusively over verified HTTPS and set the Secure cookie attribute.".into(),
             passed: false,
         });
     } else {
         findings.push(LabFinding {
             id: "LAB-COOKIE-SECURE".into(),
             severity: LabSeverity::Pass,
-            title: "Secure Cookie & HTTPS Enforced".into(),
-            detail: "Session cookie carries Secure over HTTPS profile.".into(),
-            recommendation: "Maintain HSTS and Secure flags.".into(),
+            title: "Verified HTTPS & Secure Cookie Enforced".into(),
+            detail: "Genuine TLS handshake succeeded and session cookie carries Secure.".into(),
+            recommendation: "Maintain TLS 1.2/1.3 and Secure flags.".into(),
             passed: true,
         });
     }
+
+    // 1b. HSTS Header presence (explicitly distinct from browser HSTS enforcement)
+    findings.push(if input.hsts_header_present {
+        LabFinding {
+            id: "LAB-HSTS-HEADER".into(),
+            severity: LabSeverity::Pass,
+            title: "HSTS Response Header Present".into(),
+            detail: "Server emitted Strict-Transport-Security header (header presence verified; browser-level HSTS pinning/redirect behavior is outside single-request scope).".into(),
+            recommendation: "Maintain max-age>=31536000 and includeSubDomains.".into(),
+            passed: true,
+        }
+    } else {
+        LabFinding {
+            id: "LAB-HSTS-HEADER".into(),
+            severity: LabSeverity::Medium,
+            title: "Missing HSTS Response Header".into(),
+            detail: "Strict-Transport-Security header was absent from login response.".into(),
+            recommendation: "Emit Strict-Transport-Security on all HTTPS responses.".into(),
+            passed: false,
+        }
+    });
 
     // 2. HttpOnly
     let has_httponly = cookie_lower.split(';').any(|p| p.trim() == "httponly");

@@ -1,6 +1,6 @@
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -75,18 +75,28 @@ fn join_worker(handle: thread::JoinHandle<()>) {
     let _ = handle.join();
 }
 
-/// Constructs a targeted WinDivert filter expression matching only managed targets.
+/// Constructs a targeted WinDivert filter expression matching only managed IPv4 targets.
 /// Prevents global system-wide diversion of unrelated Hyper-V, VPN, or ICS traffic.
 pub fn build_target_filter(ips: &[Ipv4Addr]) -> String {
-    if ips.is_empty() {
-        "false".to_string()
-    } else {
-        let clauses: Vec<String> = ips
-            .iter()
-            .map(|ip| format!("(ip.SrcAddr == {} or ip.DstAddr == {})", ip, ip))
-            .collect();
-        clauses.join(" or ")
+    build_target_filter_dual(ips, &[])
+}
+
+/// Constructs a targeted WinDivert filter expression matching managed IPv4 and IPv6 targets.
+pub fn build_target_filter_dual(v4_ips: &[Ipv4Addr], v6_ips: &[Ipv6Addr]) -> String {
+    if v4_ips.is_empty() && v6_ips.is_empty() {
+        return "false".to_string();
     }
+    let mut clauses: Vec<String> = v4_ips
+        .iter()
+        .map(|ip| format!("(ip.SrcAddr == {} or ip.DstAddr == {})", ip, ip))
+        .collect();
+    for ip6 in v6_ips {
+        clauses.push(format!(
+            "(ipv6.SrcAddr == {} or ipv6.DstAddr == {})",
+            ip6, ip6
+        ));
+    }
+    clauses.join(" or ")
 }
 
 #[derive(Clone)]
@@ -94,6 +104,7 @@ pub struct TrafficLimiter {
     rules: Arc<RwLock<HashMap<Ipv4Addr, HostLimitRule>>>,
     fault_profiles: Arc<RwLock<HashMap<Ipv4Addr, FaultProfile>>>,
     inspected_hosts: Arc<RwLock<HashSet<Ipv4Addr>>>,
+    inspected_v6_hosts: Arc<RwLock<HashSet<Ipv6Addr>>>,
     has_faults: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     dry_run: Arc<AtomicBool>,
@@ -124,6 +135,7 @@ impl TrafficLimiter {
         let rules = Arc::new(RwLock::new(HashMap::new()));
         let fault_profiles = Arc::new(RwLock::new(HashMap::new()));
         let inspected_hosts = Arc::new(RwLock::new(HashSet::new()));
+        let inspected_v6_hosts = Arc::new(RwLock::new(HashSet::new()));
         let flow_tracker = Arc::new(RwLock::new(FlowTracker::new(120)));
         let dns_engine = Arc::new(parking_lot::Mutex::new(
             crate::defense::DnsAnomalyEngine::new(4.0, 50),
@@ -142,6 +154,7 @@ impl TrafficLimiter {
         let p_rules = Arc::clone(&rules);
         let p_faults = Arc::clone(&fault_profiles);
         let p_inspected = Arc::clone(&inspected_hosts);
+        let p_inspected_v6 = Arc::clone(&inspected_v6_hosts);
         let p_tracker = Arc::clone(&flow_tracker);
         let p_dns_engine = Arc::clone(&dns_engine);
         let p_dns_alerts = Arc::clone(&dns_alerts);
@@ -149,27 +162,45 @@ impl TrafficLimiter {
         let p_corr = Arc::clone(&correlation);
 
         let inspection_pipeline = Arc::new(InspectionPipeline::new(2048, move |pkt, metrics| {
-            if pkt.data.len() < 20 || ((pkt.data[0] >> 4) & 0x0f) != 4 {
+            if pkt.data.len() < 20 {
                 metrics.record_malformed();
                 return;
             }
-            let managed_ips = collect_target_ips(&p_rules, &p_faults, &p_inspected);
+            let version = (pkt.data[0] >> 4) & 0x0f;
             let corr_guard = p_corr.read().clone();
-            observe_ipv4_slice(
-                &pkt.data,
-                &p_tracker,
-                &managed_ips,
-                &p_dns_engine,
-                &p_dns_alerts,
-                &p_tls,
-                corr_guard.as_deref(),
-            );
+            if version == 4 {
+                let managed_ips = collect_target_ips(&p_rules, &p_faults, &p_inspected);
+                observe_ipv4_slice(
+                    &pkt.data,
+                    &p_tracker,
+                    &managed_ips,
+                    &p_dns_engine,
+                    &p_dns_alerts,
+                    &p_tls,
+                    corr_guard.as_deref(),
+                );
+            } else if version == 6 && pkt.data.len() >= 40 {
+                let managed_v6: Vec<Ipv6Addr> = p_inspected_v6.read().iter().copied().collect();
+                if !observe_ipv6_slice(
+                    &pkt.data,
+                    &managed_v6,
+                    &p_dns_engine,
+                    &p_dns_alerts,
+                    &p_tls,
+                    corr_guard.as_deref(),
+                ) {
+                    metrics.record_malformed();
+                }
+            } else {
+                metrics.record_malformed();
+            }
         }));
 
         Self {
             rules,
             fault_profiles,
             inspected_hosts,
+            inspected_v6_hosts,
             has_faults: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             dry_run: Arc::new(AtomicBool::new(false)),
@@ -242,7 +273,8 @@ impl TrafficLimiter {
             }
         } else if self.dry_run.load(Ordering::Relaxed) {
             let ips = collect_target_ips(&self.rules, &self.fault_profiles, &self.inspected_hosts);
-            *LAST_OPENED_FILTER.lock() = Some(build_target_filter(&ips));
+            let v6_ips = self.inspected_v6_ips();
+            *LAST_OPENED_FILTER.lock() = Some(build_target_filter_dual(&ips, &v6_ips));
         }
     }
 
@@ -269,20 +301,36 @@ impl TrafficLimiter {
         self.correlation.read().clone()
     }
 
-    /// Observes a raw IPv4 packet slice and updates the 5-tuple stateful flow table.
+    /// Observes a raw IPv4 or IPv6 packet slice and updates the stateful flow/correlation tables.
     pub fn observe_packet(&self, pkt: &[u8]) {
-        let managed_ips =
-            collect_target_ips(&self.rules, &self.fault_profiles, &self.inspected_hosts);
+        if pkt.is_empty() {
+            return;
+        }
+        let version = (pkt[0] >> 4) & 0x0f;
         let corr = self.correlation.read().clone();
-        observe_ipv4_slice(
-            pkt,
-            &self.flow_tracker,
-            &managed_ips,
-            &self.dns_engine,
-            &self.dns_alerts,
-            &self.tls_reassembler,
-            corr.as_deref(),
-        );
+        if version == 4 {
+            let managed_ips =
+                collect_target_ips(&self.rules, &self.fault_profiles, &self.inspected_hosts);
+            observe_ipv4_slice(
+                pkt,
+                &self.flow_tracker,
+                &managed_ips,
+                &self.dns_engine,
+                &self.dns_alerts,
+                &self.tls_reassembler,
+                corr.as_deref(),
+            );
+        } else if version == 6 {
+            let managed_v6 = self.inspected_v6_ips();
+            let _ = observe_ipv6_slice(
+                pkt,
+                &managed_v6,
+                &self.dns_engine,
+                &self.dns_alerts,
+                &self.tls_reassembler,
+                corr.as_deref(),
+            );
+        }
     }
 
     /// Enqueues a packet into the bounded asynchronous inspection pipeline (non-blocking).
@@ -437,6 +485,41 @@ impl TrafficLimiter {
         ips
     }
 
+    /// Enrolls an explicitly authorized IPv6 address for gateway inspection.
+    pub fn inspect_v6(&self, ip: Ipv6Addr) -> Result<(), String> {
+        let was_running = self.running.load(Ordering::SeqCst);
+        self.inspected_v6_hosts.write().insert(ip);
+        LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
+
+        if let Err(e) = self.ensure_started() {
+            self.inspected_v6_hosts.write().remove(&ip);
+            return Err(e);
+        }
+        if was_running || self.dry_run.load(Ordering::Relaxed) {
+            self.reload_filter();
+        }
+        Ok(())
+    }
+
+    pub fn uninspect_v6(&self, ip: &Ipv6Addr) {
+        self.inspected_v6_hosts.write().remove(ip);
+        if self.rules.read().is_empty()
+            && self.fault_profiles.read().is_empty()
+            && self.inspected_hosts.read().is_empty()
+            && self.inspected_v6_hosts.read().is_empty()
+        {
+            self.stop();
+        } else {
+            self.reload_filter();
+        }
+    }
+
+    pub fn inspected_v6_ips(&self) -> Vec<Ipv6Addr> {
+        let mut ips: Vec<Ipv6Addr> = self.inspected_v6_hosts.read().iter().copied().collect();
+        ips.sort();
+        ips
+    }
+
     pub fn set_fault(&self, ip: Ipv4Addr, profile: FaultProfile) -> Result<(), String> {
         let was_running = self.running.load(Ordering::SeqCst);
         self.fault_profiles.write().insert(ip, profile);
@@ -511,6 +594,7 @@ impl TrafficLimiter {
         let rules = Arc::clone(&self.rules);
         let fault_profiles = Arc::clone(&self.fault_profiles);
         let inspected_hosts = Arc::clone(&self.inspected_hosts);
+        let inspected_v6_hosts = Arc::clone(&self.inspected_v6_hosts);
         let has_faults = Arc::clone(&self.has_faults);
         let running = Arc::clone(&self.running);
         let filter_reload = Arc::clone(&self.filter_reload);
@@ -523,6 +607,7 @@ impl TrafficLimiter {
                 rules,
                 fault_profiles,
                 inspected_hosts,
+                inspected_v6_hosts,
                 has_faults,
                 running,
                 filter_reload,
@@ -618,9 +703,9 @@ fn observe_ipv4_slice(
     };
 
     let tuple = ConnectionTupleKey {
-        managed_ip,
+        managed_ip: IpAddr::V4(managed_ip),
         managed_port,
-        remote_ip,
+        remote_ip: IpAddr::V4(remote_ip),
         remote_port,
         protocol: proto,
     };
@@ -642,24 +727,26 @@ fn observe_ipv4_slice(
             }
             if let Some(corr) = correlation {
                 let dns_host = if dst_port == 53 { src_ip } else { dst_ip };
-                corr.record_dns(dns_host, &obs, false);
+                corr.record_dns(IpAddr::V4(dns_host), &obs, false);
             }
         }
     } else if proto == 6 && pkt.len() >= ihl + 20 {
         let tcp_offset = (((pkt[ihl + 12] >> 4) & 0x0f) * 4) as usize;
+        let seq = u32::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5], pkt[ihl + 6], pkt[ihl + 7]]);
         if tcp_offset >= 20 && pkt.len() > ihl + tcp_offset {
             let tcp_payload = &pkt[ihl + tcp_offset..];
             let flow_id = TcpFlowId {
-                src_ip,
+                src_ip: IpAddr::V4(src_ip),
                 src_port,
-                dst_ip,
+                dst_ip: IpAddr::V4(dst_ip),
                 dst_port,
             };
-            if let Some(meta) =
-                tls_reassembler
-                    .lock()
-                    .feed_segment(flow_id, tcp_payload, Instant::now())
-            {
+            if let Some(meta) = tls_reassembler.lock().feed_segment_with_seq(
+                flow_id,
+                seq,
+                tcp_payload,
+                Instant::now(),
+            ) {
                 if let Some(corr) = correlation {
                     corr.record_tls_handshake(tuple, &meta, "tls");
                 }
@@ -673,6 +760,187 @@ fn observe_ipv4_slice(
             }
         }
     }
+}
+
+/// Parses an IPv6 packet slice, safely walking IPv6 extension headers and fragment markers,
+/// and feeds TCP/UDP/DNS/TLS/QUIC intelligence into `CorrelationEngine`.
+fn observe_ipv6_slice(
+    pkt: &[u8],
+    managed_v6_ips: &[Ipv6Addr],
+    dns_engine: &parking_lot::Mutex<crate::defense::DnsAnomalyEngine>,
+    dns_alerts: &parking_lot::Mutex<Vec<crate::defense::DnsAnomalyAlert>>,
+    tls_reassembler: &parking_lot::Mutex<TcpHandshakeReassembler>,
+    correlation: Option<&CorrelationEngine>,
+) -> bool {
+    if pkt.len() < 40 || ((pkt[0] >> 4) & 0x0f) != 6 {
+        return false;
+    }
+    let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let total_expected = 40usize.saturating_add(payload_len);
+    let pkt = if pkt.len() >= total_expected {
+        &pkt[..total_expected]
+    } else {
+        return false;
+    };
+
+    let mut src_octets = [0u8; 16];
+    let mut dst_octets = [0u8; 16];
+    src_octets.copy_from_slice(&pkt[8..24]);
+    dst_octets.copy_from_slice(&pkt[24..40]);
+    let src_ip = Ipv6Addr::from(src_octets);
+    let dst_ip = Ipv6Addr::from(dst_octets);
+
+    let mut next_hdr = pkt[6];
+    let mut offset = 40usize;
+    let mut fragmented_non_initial = false;
+
+    for _ in 0..8 {
+        match next_hdr {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60)
+            0 | 43 | 60 => {
+                if offset + 8 > pkt.len() {
+                    return false;
+                }
+                let hdr_len = (pkt[offset + 1] as usize + 1) * 8;
+                next_hdr = pkt[offset];
+                if offset + hdr_len > pkt.len() {
+                    return false;
+                }
+                offset += hdr_len;
+            }
+            // Fragment Header (44)
+            44 => {
+                if offset + 8 > pkt.len() {
+                    return false;
+                }
+                let frag_field = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+                let frag_offset = frag_field >> 3;
+                let more_frags = (frag_field & 0x0001) != 0;
+                next_hdr = pkt[offset];
+                offset += 8;
+                if frag_offset != 0 || more_frags {
+                    fragmented_non_initial = true;
+                }
+            }
+            // Authentication Header (51)
+            51 => {
+                if offset + 8 > pkt.len() {
+                    return false;
+                }
+                let hdr_len = (pkt[offset + 1] as usize + 2) * 4;
+                next_hdr = pkt[offset];
+                if offset + hdr_len > pkt.len() {
+                    return false;
+                }
+                offset += hdr_len;
+            }
+            _ => break,
+        }
+    }
+
+    if fragmented_non_initial {
+        // Record L3 flow byte count without misparsing non-initial fragments as L4 headers.
+        let is_inbound = managed_v6_ips.contains(&dst_ip) && !managed_v6_ips.contains(&src_ip);
+        let (managed_ip, remote_ip) = if is_inbound {
+            (dst_ip, src_ip)
+        } else {
+            (src_ip, dst_ip)
+        };
+        if let Some(corr) = correlation {
+            corr.record_packet_flow(
+                ConnectionTupleKey {
+                    managed_ip: IpAddr::V6(managed_ip),
+                    managed_port: 0,
+                    remote_ip: IpAddr::V6(remote_ip),
+                    remote_port: 0,
+                    protocol: next_hdr,
+                },
+                pkt.len() as u64,
+            );
+        }
+        return true;
+    }
+
+    let (src_port, dst_port) = if (next_hdr == 6 || next_hdr == 17) && pkt.len() >= offset + 4 {
+        (
+            u16::from_be_bytes([pkt[offset], pkt[offset + 1]]),
+            u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let is_inbound = managed_v6_ips.contains(&dst_ip) && !managed_v6_ips.contains(&src_ip);
+    let (managed_ip, managed_port, remote_ip, remote_port) = if is_inbound {
+        (dst_ip, dst_port, src_ip, src_port)
+    } else {
+        (src_ip, src_port, dst_ip, dst_port)
+    };
+
+    let tuple = ConnectionTupleKey {
+        managed_ip: IpAddr::V6(managed_ip),
+        managed_port,
+        remote_ip: IpAddr::V6(remote_ip),
+        remote_port,
+        protocol: next_hdr,
+    };
+
+    if let Some(corr) = correlation {
+        corr.record_packet_flow(tuple.clone(), pkt.len() as u64);
+    }
+
+    if next_hdr == 17 && (src_port == 53 || dst_port == 53) && pkt.len() >= offset + 8 {
+        let udp_payload = &pkt[offset + 8..];
+        if let Some(obs) = crate::monitor::dns_dissector::DnsDissector::parse_message(udp_payload) {
+            if let Some(alert) = dns_engine.lock().evaluate_domain(&obs.qname) {
+                let mut alerts = dns_alerts.lock();
+                if alerts.len() >= 100 {
+                    alerts.remove(0);
+                }
+                alerts.push(alert);
+            }
+            if let Some(corr) = correlation {
+                let dns_host = if dst_port == 53 { src_ip } else { dst_ip };
+                corr.record_dns(IpAddr::V6(dns_host), &obs, false);
+            }
+        }
+    } else if next_hdr == 6 && pkt.len() >= offset + 20 {
+        let tcp_offset = (((pkt[offset + 12] >> 4) & 0x0f) * 4) as usize;
+        let seq = u32::from_be_bytes([
+            pkt[offset + 4],
+            pkt[offset + 5],
+            pkt[offset + 6],
+            pkt[offset + 7],
+        ]);
+        if tcp_offset >= 20 && pkt.len() > offset + tcp_offset {
+            let tcp_payload = &pkt[offset + tcp_offset..];
+            let flow_id = TcpFlowId {
+                src_ip: IpAddr::V6(src_ip),
+                src_port,
+                dst_ip: IpAddr::V6(dst_ip),
+                dst_port,
+            };
+            if let Some(meta) = tls_reassembler.lock().feed_segment_with_seq(
+                flow_id,
+                seq,
+                tcp_payload,
+                Instant::now(),
+            ) {
+                if let Some(corr) = correlation {
+                    corr.record_tls_handshake(tuple, &meta, "tls");
+                }
+            }
+        }
+    } else if next_hdr == 17 && (dst_port == 443 || src_port == 443) && pkt.len() >= offset + 8 {
+        let udp_payload = &pkt[offset + 8..];
+        if let Some(quic_meta) = QuicDissector::parse_packet(udp_payload) {
+            if let Some(corr) = correlation {
+                corr.record_quic_metadata(tuple, &quic_meta);
+            }
+        }
+    }
+
+    true
 }
 
 impl Drop for TrafficLimiter {
@@ -718,6 +986,7 @@ fn run_windivert_loop(
     rules: Arc<RwLock<HashMap<Ipv4Addr, HostLimitRule>>>,
     fault_profiles: Arc<RwLock<HashMap<Ipv4Addr, FaultProfile>>>,
     inspected_hosts: Arc<RwLock<HashSet<Ipv4Addr>>>,
+    inspected_v6_hosts: Arc<RwLock<HashSet<Ipv6Addr>>>,
     has_faults: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
     filter_reload: Arc<AtomicBool>,
@@ -964,7 +1233,9 @@ fn run_windivert_loop(
         // Open WinDivert on forward layer: layer 1 = NETWORK_FORWARD
         // Build scoped target filter to prevent capturing unrelated Hyper-V, VPN, or ICS traffic
         let target_ips = collect_target_ips(&rules, &fault_profiles, &inspected_hosts);
-        let filter_str = build_target_filter(&target_ips);
+        let mut target_v6: Vec<Ipv6Addr> = inspected_v6_hosts.read().iter().copied().collect();
+        target_v6.sort();
+        let filter_str = build_target_filter_dual(&target_ips, &target_v6);
         *LAST_OPENED_FILTER.lock() = Some(filter_str.clone());
         let filter = match CString::new(filter_str.as_str()) {
             Ok(f) => f,
@@ -1038,6 +1309,10 @@ fn run_windivert_loop(
             // Parse IPv4 header
             let version = (packet_buf[0] >> 4) & 0x0f;
             if version != 4 {
+                if version == 6 {
+                    // Enqueue IPv6 packet for asynchronous inspection without blocking forwarding.
+                    let _ = inspection_pipeline.try_enqueue(&packet_buf[..read_len as usize]);
+                }
                 // Forward non-IPv4 (such as IPv6) unchanged so host IPv6 connectivity is preserved.
                 // (Target-specific IPv6 bandwidth shaping is currently not implemented).
                 let _ = unsafe {

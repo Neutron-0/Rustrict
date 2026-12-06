@@ -5,12 +5,20 @@ use axum::{
     routing::{get, post},
     Router,
 };
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as HyperAutoBuilder;
+use hyper_util::service::TowerToHyperService;
 use parking_lot::RwLock;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::oneshot;
+use tokio_rustls::TlsAcceptor;
+use tower::Service;
+
+use crate::tls_cert::generate_ephemeral_lab_cert;
 
 pub const SYNTHETIC_TOKEN_PREFIX: &str = "RUSTRICT_LAB_";
 
@@ -69,16 +77,21 @@ pub struct SyntheticTargetHandle {
     pub addr: SocketAddr,
     pub profile: LabProfile,
     pub scheme: &'static str,
+    cert_der: Option<Vec<u8>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl SyntheticTargetHandle {
     pub fn base_url(&self) -> String {
-        format!("http://{}", self.addr)
+        format!("{}://{}", self.scheme, self.addr)
     }
 
     pub fn effective_scheme(&self) -> &'static str {
         self.scheme
+    }
+
+    pub fn cert_der(&self) -> Option<&[u8]> {
+        self.cert_der.as_deref()
     }
 
     pub fn stop(mut self) {
@@ -121,32 +134,93 @@ pub async fn start_synthetic_target(
         .route("/account/action", post(handle_action))
         .with_state(state);
 
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                let _ = rx.await;
-            })
-            .await;
-    });
+    let (tx, mut rx) = oneshot::channel::<()>();
 
-    Ok(SyntheticTargetHandle {
-        addr: local_addr,
-        profile,
-        // Hardened profile simulates HTTPS-terminated transport semantics in the local test harness.
-        scheme: match profile {
-            LabProfile::Insecure => "http",
-            LabProfile::Hardened => "https",
-        },
-        shutdown_tx: Some(tx),
-    })
+    match profile {
+        LabProfile::Insecure => {
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        let _ = rx.await;
+                    })
+                    .await;
+            });
+            Ok(SyntheticTargetHandle {
+                addr: local_addr,
+                profile,
+                scheme: "http",
+                cert_der: None,
+                shutdown_tx: Some(tx),
+            })
+        }
+        LabProfile::Hardened => {
+            let extra_ip = if bind_cfg.bind_ip.is_loopback() {
+                None
+            } else {
+                Some(bind_cfg.bind_ip)
+            };
+            let cert = generate_ephemeral_lab_cert(extra_ip)?;
+            let cert_der = cert.cert_der.clone();
+
+            let provider = Arc::new(rustls::crypto::ring::default_provider());
+            let tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS protocol config failed: {}", e))?
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from(cert.cert_der)],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_pkcs8_der)),
+                )
+                .map_err(|e| format!("Failed to configure TLS server cert: {}", e))?;
+
+            let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = &mut rx => break,
+                        accept_res = listener.accept() => {
+                            let Ok((tcp_stream, _peer)) = accept_res else {
+                                break;
+                            };
+                            let acceptor = acceptor.clone();
+                            let app = app.clone();
+                            tokio::spawn(async move {
+                                let Ok(tls_stream) = acceptor.accept(tcp_stream).await else {
+                                    return;
+                                };
+                                let io = TokioIo::new(tls_stream);
+                                let hyper_svc = TowerToHyperService::new(
+                                    tower::service_fn(move |req: axum::http::Request<hyper::body::Incoming>| {
+                                        let mut app = app.clone();
+                                        let req = req.map(axum::body::Body::new);
+                                        async move { app.call(req).await }
+                                    })
+                                );
+                                let _ = HyperAutoBuilder::new(TokioExecutor::new())
+                                    .serve_connection(io, hyper_svc)
+                                    .await;
+                            });
+                        }
+                    }
+                }
+            });
+
+            Ok(SyntheticTargetHandle {
+                addr: local_addr,
+                profile,
+                scheme: "https",
+                cert_der: Some(cert_der),
+                shutdown_tx: Some(tx),
+            })
+        }
+    }
 }
 
-fn generate_synthetic_token() -> String {
+fn generate_synthetic_token() -> Result<String, String> {
     let mut buf = [0u8; 16];
-    let _ = getrandom::getrandom(&mut buf);
+    getrandom::getrandom(&mut buf).map_err(|e| format!("CSPRNG token failure: {}", e))?;
     let hex: String = buf.iter().map(|b| format!("{:02x}", b)).collect();
-    format!("{}{}", SYNTHETIC_TOKEN_PREFIX, hex)
+    Ok(format!("{}{}", SYNTHETIC_TOKEN_PREFIX, hex))
 }
 
 fn extract_session_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
@@ -165,8 +239,21 @@ fn extract_session_token(headers: &HeaderMap, query_token: Option<&str>) -> Opti
 }
 
 async fn handle_login(State(state): State<Arc<TargetState>>) -> impl IntoResponse {
-    let token = generate_synthetic_token();
-    let csrf_token = generate_synthetic_token();
+    let Ok(token) = generate_synthetic_token() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "CSPRNG failure" })),
+        )
+            .into_response();
+    };
+    let Ok(csrf_token) = generate_synthetic_token() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "CSPRNG failure" })),
+        )
+            .into_response();
+    };
+
     {
         let mut sessions = state.sessions.write();
         sessions.insert(
@@ -182,7 +269,6 @@ async fn handle_login(State(state): State<Arc<TargetState>>) -> impl IntoRespons
     let mut headers = HeaderMap::new();
     match state.profile {
         LabProfile::Insecure => {
-            // Deliberately insecure: no Secure, no HttpOnly, no SameSite, overly broad Domain, 30-day Max-Age
             let cookie = format!(
                 "lab_session={}; Path=/; Max-Age=2592000; Domain=localhost",
                 token
@@ -271,7 +357,6 @@ async fn handle_rotate(
 
     match state.profile {
         LabProfile::Insecure => {
-            // Weak rotation: keeps old token active and returns the same token
             let mut resp_headers = HeaderMap::new();
             let cookie = format!("lab_session={}; Path=/; Max-Age=2592000", old_token);
             resp_headers.insert("Set-Cookie", HeaderValue::from_str(&cookie).unwrap());
@@ -282,7 +367,13 @@ async fn handle_rotate(
             )
         }
         LabProfile::Hardened => {
-            let new_token = generate_synthetic_token();
+            let Ok(new_token) = generate_synthetic_token() else {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    HeaderMap::new(),
+                    Json(serde_json::json!({ "ok": false, "error": "CSPRNG failure" })),
+                );
+            };
             let mut sessions = state.sessions.write();
             let Some(old_entry) = sessions.remove(&old_token) else {
                 return (
@@ -320,13 +411,10 @@ async fn handle_logout(
         );
     };
     match state.profile {
-        LabProfile::Insecure => {
-            // Deliberate bug: returns 200 OK without invalidating server-side session
-            (
-                StatusCode::OK,
-                Json(serde_json::json!({ "ok": true, "invalidated": false })),
-            )
-        }
+        LabProfile::Insecure => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "invalidated": false })),
+        ),
         LabProfile::Hardened => {
             if let Some(entry) = state.sessions.write().get_mut(&token) {
                 entry.active = false;

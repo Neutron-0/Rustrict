@@ -22,8 +22,8 @@ pub enum DnsEtwStatus {
     Stopped,
 }
 
-/// Manages an optional Windows `Microsoft-Windows-DNS-Client` ETW real-time trace session.
-/// Falls back cleanly with an honest status when running without Administrator privileges.
+/// Manages a per-instance Windows `Microsoft-Windows-DNS-Client` ETW real-time trace session.
+/// Uses per-instance context (no global mutable sink) and reports elevation/stop state honestly.
 pub struct DnsEtwMonitor {
     events: Arc<Mutex<VecDeque<DnsEtwObservation>>>,
     running: Arc<AtomicBool>,
@@ -95,6 +95,13 @@ impl DnsEtwMonitor {
             }
             let _ = handle.join();
         }
+        let mut st = self.status.lock().unwrap();
+        if st.0 == DnsEtwStatus::Active {
+            *st = (
+                DnsEtwStatus::Stopped,
+                "Windows DNS Client ETW stopped cleanly".to_string(),
+            );
+        }
     }
 }
 
@@ -104,58 +111,68 @@ impl Drop for DnsEtwMonitor {
     }
 }
 
-/// Parses UTF-16LE `QueryName` and `QueryType` from a `Microsoft-Windows-DNS-Client`
-/// Event ID 3006/3008/3020 `UserData` buffer (null-terminated UTF-16LE query name followed by u32 query type).
-pub fn parse_dns_etw_user_data(
-    event_id: u16,
-    pid: u32,
-    user_data: &[u8],
-) -> Option<DnsEtwObservation> {
-    if !matches!(event_id, 3006 | 3008 | 3010 | 3020) || user_data.len() < 6 {
-        return None;
-    }
-    // Find UTF-16LE NUL terminator (0x0000 on 2-byte boundary)
+fn read_utf16le_z(buf: &[u8]) -> Option<(String, usize)> {
     let mut chars = Vec::new();
     let mut i = 0usize;
-    while i + 1 < user_data.len() {
-        let code = u16::from_le_bytes([user_data[i], user_data[i + 1]]);
+    while i + 1 < buf.len() {
+        let code = u16::from_le_bytes([buf[i], buf[i + 1]]);
         i += 2;
         if code == 0 {
-            break;
+            let s = String::from_utf16(&chars)
+                .ok()?
+                .trim_end_matches('.')
+                .to_string();
+            return Some((s, i));
         }
         chars.push(code);
         if chars.len() > 255 {
             return None;
         }
     }
-    if chars.is_empty() {
+    None
+}
+
+/// Event-specific decoder for `Microsoft-Windows-DNS-Client` ETW events:
+/// - Event ID 3006 (QueryStarted): `QueryName` (UnicodeString), `QueryType` (u32), ...
+/// - Event ID 3008 (QueryCompleted): `QueryName` (UnicodeString), `QueryType` (u32), ...
+/// - Event ID 3010 (SendQuery): `QueryName` (UnicodeString), `DnsServerIpAddress` (UnicodeString), ... (no QueryType)
+/// - Event ID 3020 (CachedResult): `QueryName` (UnicodeString), `QueryType` (u32), ...
+pub fn parse_dns_etw_user_data(
+    event_id: u16,
+    pid: u32,
+    user_data: &[u8],
+) -> Option<DnsEtwObservation> {
+    if !matches!(event_id, 3006 | 3008 | 3010 | 3020) || user_data.len() < 4 {
         return None;
     }
-    let qname = String::from_utf16(&chars)
-        .ok()?
-        .trim_end_matches('.')
-        .to_string();
-    if qname.is_empty() {
+    let (qname, next_off) = read_utf16le_z(user_data)?;
+    if qname.is_empty() || !qname.is_ascii() {
         return None;
     }
-    let query_type = if i + 4 <= user_data.len() {
-        u32::from_le_bytes([
-            user_data[i],
-            user_data[i + 1],
-            user_data[i + 2],
-            user_data[i + 3],
-        ]) as u16
-    } else {
-        1
+
+    let query_type = match event_id {
+        3006 | 3008 | 3020 => {
+            if next_off + 4 > user_data.len() {
+                return None;
+            }
+            u32::from_le_bytes([
+                user_data[next_off],
+                user_data[next_off + 1],
+                user_data[next_off + 2],
+                user_data[next_off + 3],
+            ]) as u16
+        }
+        // Event 3010 carries DnsServerIpAddress (UnicodeString) rather than QueryType
+        3010 => 0,
+        _ => return None,
     };
 
     Some(DnsEtwObservation {
         qname,
         query_type,
-        source: "windows_dns_etw".to_string(),
+        source: format!("windows_dns_etw_{}", event_id),
         process_id: if pid > 0 { Some(pid) } else { None },
         process_name: None,
-        // OS DNS Client ETW observes queries before DoH/DoT transport encryption
         encrypted_dns_hint: true,
     })
 }
@@ -175,7 +192,6 @@ mod win_etw {
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_ALREADY_EXISTS: u32 = 183;
 
-    // Microsoft-Windows-DNS-Client: {1C95126E-7EEA-49A9-A3FE-A378B03DDB4D}
     const DNS_CLIENT_GUID: Guid = Guid {
         data1: 0x1C95126E,
         data2: 0x7EEA,
@@ -309,32 +325,26 @@ mod win_etw {
         fn CloseTrace(trace_handle: u64) -> u32;
     }
 
-    static ETW_EVENTS_SINK: Mutex<Option<Arc<Mutex<VecDeque<DnsEtwObservation>>>>> =
-        Mutex::new(None);
-
     unsafe extern "system" fn on_event_record(record: *mut EventRecord) {
         if record.is_null() {
             return;
         }
         let rec = &*record;
-        if rec.user_data.is_null() || rec.user_data_length == 0 {
+        if rec.user_data.is_null() || rec.user_data_length == 0 || rec.user_context.is_null() {
             return;
         }
+        let sink = &*(rec.user_context as *const Mutex<VecDeque<DnsEtwObservation>>);
         let slice = std::slice::from_raw_parts(rec.user_data, rec.user_data_length as usize);
         if let Some(obs) = parse_dns_etw_user_data(
             rec.event_header.event_descriptor_id,
             rec.event_header.process_id,
             slice,
         ) {
-            if let Ok(guard) = ETW_EVENTS_SINK.lock() {
-                if let Some(ref queue) = *guard {
-                    if let Ok(mut q) = queue.lock() {
-                        if q.len() >= 256 {
-                            q.pop_front();
-                        }
-                        q.push_back(obs);
-                    }
+            if let Ok(mut q) = sink.lock() {
+                if q.len() >= 256 {
+                    q.pop_front();
                 }
+                q.push_back(obs);
             }
         }
     }
@@ -367,13 +377,11 @@ mod win_etw {
         running: Arc<AtomicBool>,
         status: Arc<Mutex<(DnsEtwStatus, String)>>,
     ) {
-        *ETW_EVENTS_SINK.lock().unwrap() = Some(events);
         if !running.load(Ordering::SeqCst) {
             return;
         }
         let wide: Vec<u16> = SESSION_NAME.encode_utf16().chain(Some(0)).collect();
 
-        // Clean up any stale trace with the same name
         stop_session();
 
         let mut buf = alloc_properties_buf();
@@ -401,7 +409,7 @@ mod win_etw {
                 session_handle,
                 &DNS_CLIENT_GUID,
                 EVENT_CONTROL_CODE_ENABLE_PROVIDER,
-                4, // TRACE_LEVEL_INFORMATION
+                4,
                 0,
                 0,
                 0,
@@ -420,11 +428,13 @@ mod win_etw {
             return;
         }
 
+        let sink_ptr = Arc::as_ptr(&events) as *mut c_void;
         let mut logger_name = wide.clone();
         let mut logfile: EventTraceLogfileW = unsafe { std::mem::zeroed() };
         logfile.logger_name = logger_name.as_mut_ptr();
         logfile.process_trace_mode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
         logfile.event_record_callback = Some(on_event_record);
+        logfile.context = sink_ptr;
 
         let trace_handle = unsafe { OpenTraceW(&mut logfile) };
         if trace_handle == u64::MAX {
@@ -437,6 +447,9 @@ mod win_etw {
         }
 
         if !running.load(Ordering::SeqCst) {
+            unsafe {
+                CloseTrace(trace_handle);
+            }
             stop_session();
             return;
         }
@@ -450,12 +463,6 @@ mod win_etw {
         let _ = unsafe { ProcessTrace(handles.as_ptr(), 1, std::ptr::null(), std::ptr::null()) };
         unsafe {
             CloseTrace(trace_handle);
-        }
-        if !running.load(Ordering::Relaxed) {
-            *status.lock().unwrap() = (
-                DnsEtwStatus::Stopped,
-                "Windows DNS Client ETW stopped cleanly".to_string(),
-            );
         }
         stop_session();
     }

@@ -42,7 +42,19 @@ pub fn save_credentials(path: &PathBuf, creds: &DeviceCredentials) -> Result<(),
     #[cfg(not(windows))]
     let bytes = json;
 
-    std::fs::write(path, bytes).map_err(|e| e.to_string())
+    std::fs::write(path, bytes).map_err(|e| e.to_string())?;
+    #[cfg(windows)]
+    {
+        if let Ok(user) = std::env::var("USERNAME") {
+            let _ = std::process::Command::new("icacls")
+                .arg(path)
+                .arg("/inheritance:r")
+                .arg("/grant:r")
+                .arg(format!("{}:(R,W)", user))
+                .output();
+        }
+    }
+    Ok(())
 }
 
 /// Loads per-device credentials protected with Windows DPAPI (`CryptUnprotectData`).

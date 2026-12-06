@@ -39,6 +39,8 @@ pub async fn ws_handler(
             Some(t) if crate::server::routes::constant_time_eq_str(t, expected) => {}
             _ => return Err(StatusCode::UNAUTHORIZED),
         }
+    } else if !state.allow_insecure_dev_mode {
+        return Err(StatusCode::UNAUTHORIZED);
     }
 
     // 3. Perform WebSocket handshake upgrade

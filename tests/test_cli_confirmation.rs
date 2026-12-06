@@ -177,7 +177,13 @@ fn test_cli_adjust_cancelled_no() {
 
 #[test]
 fn test_cli_mock_mode_notice() {
-    let mut cli = RustrictCli::new_for_testing();
+    // Without explicit mock opt-in, mock provider remains disabled
+    let mut strict_cli = RustrictCli::new_for_testing();
+    strict_cli.handle_router(&["connect", "mock"]);
+    assert!(strict_cli.policy_engine().query_active_policies().is_err());
+
+    // Isolated mock-enabled test instance does not rely on global env vars
+    let mut cli = RustrictCli::new_for_testing_with_mock(true);
     cli.handle_router(&["connect", "mock"]);
     let target_ip = Ipv4Addr::new(192, 168, 1, 99);
     let target_mac = MacAddress([0x00, 0x11, 0x22, 0x33, 0x44, 0x99]);
@@ -206,7 +212,7 @@ fn test_cli_mock_mode_notice() {
 
 #[test]
 fn test_cli_validate_evidence_command() {
-    let mut cli = RustrictCli::new_for_testing();
+    let mut cli = RustrictCli::new_for_testing_with_mock(true);
     cli.handle_router(&["connect", "mock"]);
 
     let temp_file = std::env::temp_dir().join(format!("cli_val_{}.json", std::process::id()));

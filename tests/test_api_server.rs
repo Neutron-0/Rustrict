@@ -68,7 +68,9 @@ async fn test_agent_telemetry_post_endpoint() {
     let bus = EventBus::new(10);
     let mut rx = bus.subscribe();
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(bus, hosts, None, None));
+    let mut app_state = AppState::new(bus, hosts, None, None);
+    app_state.allow_insecure_dev_mode = true;
+    let state = Arc::new(app_state);
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -174,7 +176,9 @@ async fn test_router_rest_endpoints_return_real_engine_state() {
 
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(bus, hosts, None, Some(engine)));
+    let mut app_state = AppState::new(bus, hosts, None, Some(engine));
+    app_state.allow_insecure_dev_mode = true;
+    let state = Arc::new(app_state);
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -209,7 +213,9 @@ async fn test_router_rest_endpoints_return_real_engine_state() {
 async fn test_api_body_limit_enforced() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(bus, hosts, None, None));
+    let mut app_state = AppState::new(bus, hosts, None, None);
+    app_state.allow_insecure_dev_mode = true;
+    let state = Arc::new(app_state);
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -301,4 +307,49 @@ async fn test_ws_origin_and_auth_validation() {
         .unwrap();
     // HTTP client without WS handshake upgrade headers gets 400 Bad Request or 426 Upgrade Required from Axum, NOT 401 or 403!
     assert!(resp.status() != 401 && resp.status() != 403);
+}
+
+#[tokio::test]
+async fn test_fail_closed_when_auth_token_missing_and_remote_bind_guard() {
+    use rustrict::server::{validate_controller_bind, ControllerBindConfig};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    let bus = EventBus::new(10);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState::new(bus, hosts, None, None));
+
+    let remote_cfg = ControllerBindConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 3001),
+        allow_remote: false,
+    };
+    assert!(validate_controller_bind(&remote_cfg, &state).is_err());
+
+    let remote_no_auth = ControllerBindConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 3001),
+        allow_remote: true,
+    };
+    assert!(validate_controller_bind(&remote_no_auth, &state).is_err());
+
+    let app = create_app(state);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let hosts_resp = client
+        .get(format!("http://{}/api/hosts", addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hosts_resp.status(), 401);
+
+    let telem_resp = client
+        .post(format!("http://{}/api/agent/telemetry", addr))
+        .json(&serde_json::json!({"device_id": "node-1"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(telem_resp.status(), 401);
 }
