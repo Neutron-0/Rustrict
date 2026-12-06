@@ -136,10 +136,12 @@ pub trait PersistenceOps: Send + Sync {
     fn ensure_dir(&self, dir: &Path) -> Result<(), String>;
     fn apply_dir_acl(&self, dir: &Path) -> Result<(), String>;
     fn write_temp(&self, tmp: &Path, json: &str) -> Result<(), String>;
+    fn sync_temp(&self, tmp: &Path) -> Result<(), String>;
     fn apply_temp_acl(&self, tmp: &Path) -> Result<(), String>;
     fn verify_temp_acl(&self, tmp: &Path) -> Result<(), String>;
     fn backup_existing(&self, target: &Path, backup: &Path) -> Result<bool, String>;
     fn atomic_replace(&self, tmp: &Path, target: &Path) -> Result<(), String>;
+    fn sync_parent_dir(&self, target: &Path) -> Result<(), String>;
     fn verify_final_acl(&self, target: &Path) -> Result<(), String>;
     fn restore_backup(&self, backup: &Path, target: &Path) -> Result<(), String>;
     fn remove_file(&self, path: &Path) -> Result<(), String>;
@@ -151,14 +153,117 @@ pub trait RecoveryOps: Send + Sync {
     fn validate_primary(&self, path: &Path) -> Result<(), String>;
     fn validate_backup(&self, backup: &Path) -> Result<(), String>;
     fn stage_copy(&self, backup: &Path, staged: &Path) -> Result<(), String>;
+    fn sync_staged(&self, staged: &Path) -> Result<(), String>;
     fn apply_staged_acl(&self, staged: &Path) -> Result<(), String>;
     fn validate_staged(&self, staged: &Path) -> Result<(), String>;
     fn atomic_replace(&self, staged: &Path, target: &Path) -> Result<(), String>;
+    fn sync_parent_dir(&self, target: &Path) -> Result<(), String>;
     fn validate_restored_primary(&self, target: &Path) -> Result<(), String>;
     fn remove_file(&self, path: &Path) -> Result<(), String>;
 }
 
 pub struct RealRecoveryOps;
+
+fn write_and_sync_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .map_err(|e| format!("Failed to open '{}' for writing: {}", path.display(), e))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("Failed to write '{}': {}", path.display(), e))?;
+    file.sync_all()
+        .map_err(|e| format!("Failed to sync '{}': {}", path.display(), e))
+}
+
+fn sync_existing_file(path: &Path) -> Result<(), String> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|e| format!("Failed to open '{}' for sync: {}", path.display(), e))?;
+    file.sync_all()
+        .map_err(|e| format!("Failed to sync '{}': {}", path.display(), e))
+}
+
+fn atomic_replace_write_through(src: &Path, dst: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+            fn GetLastError() -> u32;
+        }
+        let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(Some(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { GetLastError() };
+            return Err(format!(
+                "MoveFileExW(WRITE_THROUGH) '{}' -> '{}' failed with Win32 error {}",
+                src.display(),
+                dst.display(),
+                err
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(src, dst).map_err(|e| {
+            format!(
+                "Failed to atomically replace '{}' with '{}': {}",
+                dst.display(),
+                src.display(),
+                e
+            )
+        })
+    }
+}
+
+fn sync_parent_directory(target: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        if let Some(parent) = target.parent() {
+            let dir = std::fs::File::open(parent).map_err(|e| {
+                format!(
+                    "Failed to open parent directory '{}' for sync: {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+            dir.sync_all().map_err(|e| {
+                format!(
+                    "Failed to sync parent directory '{}': {}",
+                    parent.display(),
+                    e
+                )
+            })?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        // On Windows, `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` requests NTFS metadata
+        // write-through; unprivileged directory handles cannot reliably `FlushFileBuffers`.
+        let _ = target;
+    }
+    Ok(())
+}
 
 fn apply_restrictive_file_permissions(path: &Path) -> Result<(), String> {
     #[cfg(windows)]
@@ -184,14 +289,18 @@ impl RecoveryOps for RealRecoveryOps {
     }
 
     fn stage_copy(&self, backup: &Path, staged: &Path) -> Result<(), String> {
-        std::fs::copy(backup, staged).map(|_| ()).map_err(|e| {
+        let bytes = std::fs::read(backup).map_err(|e| {
             format!(
-                "Failed to stage backup '{}' to '{}': {}",
+                "Failed to read backup '{}' for staging: {}",
                 backup.display(),
-                staged.display(),
                 e
             )
-        })
+        })?;
+        write_and_sync_file(staged, &bytes)
+    }
+
+    fn sync_staged(&self, staged: &Path) -> Result<(), String> {
+        sync_existing_file(staged)
     }
 
     fn apply_staged_acl(&self, staged: &Path) -> Result<(), String> {
@@ -203,14 +312,11 @@ impl RecoveryOps for RealRecoveryOps {
     }
 
     fn atomic_replace(&self, staged: &Path, target: &Path) -> Result<(), String> {
-        std::fs::rename(staged, target).map_err(|e| {
-            format!(
-                "Failed to atomically replace '{}' with staged recovery '{}': {}",
-                target.display(),
-                staged.display(),
-                e
-            )
-        })
+        atomic_replace_write_through(staged, target)
+    }
+
+    fn sync_parent_dir(&self, target: &Path) -> Result<(), String> {
+        sync_parent_directory(target)
     }
 
     fn validate_restored_primary(&self, target: &Path) -> Result<(), String> {
@@ -237,6 +343,10 @@ fn stage_backup_and_replace_primary(
         let _ = ops.remove_file(&staged);
         return Err(e);
     }
+    if let Err(e) = ops.sync_staged(&staged) {
+        let _ = ops.remove_file(&staged);
+        return Err(e);
+    }
     if let Err(e) = ops.apply_staged_acl(&staged) {
         let _ = ops.remove_file(&staged);
         return Err(e);
@@ -249,6 +359,7 @@ fn stage_backup_and_replace_primary(
         let _ = ops.remove_file(&staged);
         return Err(e);
     }
+    ops.sync_parent_dir(target)?;
     Ok(())
 }
 
@@ -272,7 +383,11 @@ impl PersistenceOps for RealFilePersistenceOps {
     }
 
     fn write_temp(&self, tmp: &Path, json: &str) -> Result<(), String> {
-        std::fs::write(tmp, json).map_err(|e| e.to_string())
+        write_and_sync_file(tmp, json.as_bytes())
+    }
+
+    fn sync_temp(&self, tmp: &Path) -> Result<(), String> {
+        sync_existing_file(tmp)
     }
 
     fn apply_temp_acl(&self, tmp: &Path) -> Result<(), String> {
@@ -295,7 +410,14 @@ impl PersistenceOps for RealFilePersistenceOps {
         if !target.exists() {
             return Ok(false);
         }
-        std::fs::copy(target, backup).map_err(|e| {
+        let bytes = std::fs::read(target).map_err(|e| {
+            format!(
+                "Failed to read '{}' for rollback backup: {}",
+                target.display(),
+                e
+            )
+        })?;
+        write_and_sync_file(backup, &bytes).map_err(|e| {
             format!(
                 "Failed to stage rollback backup '{}': {}",
                 backup.display(),
@@ -316,7 +438,11 @@ impl PersistenceOps for RealFilePersistenceOps {
     }
 
     fn atomic_replace(&self, tmp: &Path, target: &Path) -> Result<(), String> {
-        std::fs::rename(tmp, target).map_err(|e| e.to_string())
+        atomic_replace_write_through(tmp, target)
+    }
+
+    fn sync_parent_dir(&self, target: &Path) -> Result<(), String> {
+        sync_parent_directory(target)
     }
 
     fn verify_final_acl(&self, target: &Path) -> Result<(), String> {
@@ -383,6 +509,10 @@ impl RegistryBackend for FileRegistryBackend {
             let _ = self.ops.remove_file(&tmp);
             return Err(PersistError::clean(e));
         }
+        if let Err(e) = self.ops.sync_temp(&tmp) {
+            let _ = self.ops.remove_file(&tmp);
+            return Err(PersistError::clean(e));
+        }
         if let Err(e) = self.ops.apply_temp_acl(&tmp) {
             let _ = self.ops.remove_file(&tmp);
             return Err(PersistError::clean(e));
@@ -407,6 +537,14 @@ impl RegistryBackend for FileRegistryBackend {
                 let _ = self.ops.remove_file(&backup);
             }
             return Err(PersistError::clean(e));
+        }
+
+        if let Err(sync_err) = self.ops.sync_parent_dir(path) {
+            return Err(PersistError::poisoned(format!(
+                "Post-replace directory sync failed ({}); preserving backup '{}'",
+                sync_err,
+                backup.display()
+            )));
         }
 
         if let Err(verify_err) = self.ops.verify_final_acl(path) {
@@ -884,19 +1022,14 @@ impl DeviceRegistry {
     }
 }
 
-/// Applies a restrictive SDDL ACL (`D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<current_user_sid>)`)
+/// Applies a restrictive SDDL ACL (`D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;<current_user_sid>)`)
 /// using native Win32 security APIs so only SYSTEM, Administrators, and the current user have access.
 #[cfg(windows)]
 pub fn restrict_windows_acl(path: &Path) -> Result<(), String> {
     use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
 
     const TOKEN_QUERY: u32 = 0x0008;
     const TOKEN_USER_CLASS: u32 = 1;
-    const SDDL_REVISION_1: u32 = 1;
-    const SE_FILE_OBJECT: u32 = 1;
-    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
-    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
 
     #[repr(C)]
     struct SidAndAttributes {
@@ -923,27 +1056,6 @@ pub fn restrict_windows_acl(path: &Path) -> Result<(), String> {
             return_length: *mut u32,
         ) -> i32;
         fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            string_security_descriptor: *const u16,
-            string_sd_revision: u32,
-            security_descriptor: *mut *mut c_void,
-            security_descriptor_size: *mut u32,
-        ) -> i32;
-        fn GetSecurityDescriptorDacl(
-            p_security_descriptor: *mut c_void,
-            lpb_dacl_present: *mut i32,
-            p_dacl: *mut *mut c_void,
-            lpb_dacl_defaulted: *mut i32,
-        ) -> i32;
-        fn SetNamedSecurityInfoW(
-            p_object_name: *const u16,
-            object_type: u32,
-            security_info: u32,
-            psid_owner: *mut c_void,
-            psid_group: *mut c_void,
-            p_dacl: *mut c_void,
-            p_sacl: *mut c_void,
-        ) -> u32;
     }
 
     #[link(name = "kernel32")]
@@ -1010,9 +1122,52 @@ pub fn restrict_windows_acl(path: &Path) -> Result<(), String> {
         s
     };
 
+    restrict_windows_acl_for_sid_str(path, &sid_string)
+}
+
+#[cfg(windows)]
+pub fn restrict_windows_acl_for_sid_str(path: &Path, user_sid_str: &str) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const SDDL_REVISION_1: u32 = 1;
+    const SE_FILE_OBJECT: u32 = 1;
+    const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
+    const PROTECTED_DACL_SECURITY_INFORMATION: u32 = 0x8000_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+        fn GetSecurityDescriptorDacl(
+            p_security_descriptor: *mut c_void,
+            lpb_dacl_present: *mut i32,
+            p_dacl: *mut *mut c_void,
+            lpb_dacl_defaulted: *mut i32,
+        ) -> i32;
+        fn SetNamedSecurityInfoW(
+            p_object_name: *const u16,
+            object_type: u32,
+            security_info: u32,
+            psid_owner: *mut c_void,
+            psid_group: *mut c_void,
+            p_dacl: *mut c_void,
+            p_sacl: *mut c_void,
+        ) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
     let sddl = format!(
         "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
-        sid_string
+        user_sid_str
     );
     let sddl_wide: Vec<u16> = sddl.encode_utf16().chain(Some(0)).collect();
     let mut sd: *mut c_void = std::ptr::null_mut();
@@ -1069,10 +1224,12 @@ pub fn restrict_windows_acl(path: &Path) -> Result<(), String> {
 
 /// Verifies on Windows via structured Win32 ACL inspection (`GetNamedSecurityInfoW`,
 /// `GetSecurityDescriptorControl`, `GetAclInformation`, `GetAce`, `IsValidSid`/`GetLengthSid`,
-/// and `EqualSid`) that `path` has a protected DACL with exactly 3 non-inherited `ACCESS_ALLOWED_ACE`
-/// entries (`OICI` inheritance flags, Full Control) matching
-/// `[SYSTEM, Built-in Administrators, current process user SID]` as an exact multiset (preserving
-/// all 3 entries even when two SIDs are equal, e.g., LocalSystem).
+/// and `EqualSid`) that `path` has a protected non-inherited DACL matching the deduplicated
+/// expected principal set `[SYSTEM, Built-in Administrators, current process user SID]`
+/// (3 ACEs for distinct principals; 2 ACEs when `current_user_sid` equals `SYSTEM` or
+/// `Administrators`, such as `LocalSystem`, because `SetNamedSecurityInfoW` deduplicates
+/// identical ACEs) with Full Control (`FILE_ALL_ACCESS` / `GENERIC_ALL`) and exact inheritance
+/// flags (`0x00` on files, `OICI` = `0x03` on directories).
 #[cfg(windows)]
 pub fn verify_windows_acl(path: &Path) -> Result<(), String> {
     verify_windows_acl_with_expected_user_sid(path, None)
@@ -1442,12 +1599,12 @@ fn verify_windows_acl_with_expected_user_sid(
             ));
         }
         let sid_len = unsafe { GetLengthSid(ace_sid) } as usize;
-        if MIN_ACE_HEADER_AND_MASK_BYTES + sid_len > header.ace_size as usize {
+        if MIN_ACE_HEADER_AND_MASK_BYTES + sid_len != header.ace_size as usize {
             return Err(format!(
-                "ACE {} on '{}' has SID length {} exceeding ace_size {}",
+                "ACE {} on '{}' has invalid size: header+mask+SID ({}) != ace_size ({})",
                 idx,
                 path.display(),
-                sid_len,
+                MIN_ACE_HEADER_AND_MASK_BYTES + sid_len,
                 header.ace_size
             ));
         }

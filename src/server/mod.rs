@@ -15,7 +15,9 @@ pub use device_registry::{
     RecoveryOps, RegistryBackend,
 };
 #[cfg(windows)]
-pub use device_registry::{verify_windows_acl, verify_windows_acl_for_sid_str};
+pub use device_registry::{
+    restrict_windows_acl_for_sid_str, verify_windows_acl, verify_windows_acl_for_sid_str,
+};
 pub use event_bus::{EngineEvent, EventBus};
 pub use routes::{create_app, AppState, LabManager, StatusResponse, WsTicketStore};
 

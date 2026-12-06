@@ -820,10 +820,12 @@ enum FailStage {
     EnsureDir,
     ApplyDirAcl,
     WriteTemp,
+    SyncTemp,
     ApplyTempAcl,
     VerifyTempAcl,
     BackupExisting,
     AtomicReplace,
+    SyncParentDir,
     VerifyFinalAcl,
     RestoreBackup,
     RemoveFile,
@@ -891,6 +893,11 @@ impl rustrict::server::PersistenceOps for StageInjectedOps {
         self.inner.write_temp(tmp, json)
     }
 
+    fn sync_temp(&self, tmp: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::SyncTemp)?;
+        self.inner.sync_temp(tmp)
+    }
+
     fn apply_temp_acl(&self, tmp: &std::path::Path) -> Result<(), String> {
         self.check(FailStage::ApplyTempAcl)?;
         self.inner.apply_temp_acl(tmp)
@@ -917,6 +924,11 @@ impl rustrict::server::PersistenceOps for StageInjectedOps {
     ) -> Result<(), String> {
         self.check(FailStage::AtomicReplace)?;
         self.inner.atomic_replace(tmp, target)
+    }
+
+    fn sync_parent_dir(&self, target: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::SyncParentDir)?;
+        self.inner.sync_parent_dir(target)
     }
 
     fn verify_final_acl(&self, target: &std::path::Path) -> Result<(), String> {
@@ -970,6 +982,7 @@ fn file_registry_backend_stays_coherent_across_every_persistence_failure_stage()
         FailStage::EnsureDir,
         FailStage::ApplyDirAcl,
         FailStage::WriteTemp,
+        FailStage::SyncTemp,
         FailStage::ApplyTempAcl,
         FailStage::VerifyTempAcl,
         FailStage::BackupExisting,
@@ -1078,6 +1091,31 @@ fn rollback_failure_poisons_live_registry_and_preserves_backup() {
         ".bak MUST be preserved when post-restore final verification fails"
     );
 
+    // Post-replace SyncParentDir failure -> uncertain commit, .bak preserved, registry poisoned!
+    let dir_sync = dir.join("post-replace-sync-fail");
+    let reg_path_sync = dir_sync.join("enrolled_devices.json");
+    let ops_sync = Arc::new(StageInjectedOps::new());
+    let reg_sync = DeviceRegistry::with_backend(Arc::new(
+        rustrict::server::FileRegistryBackend::with_ops(reg_path_sync.clone(), ops_sync.clone()),
+    ));
+    let (_vs, tok_sync) = reg_sync
+        .enroll("dev-sync".into(), "SyncFail".into())
+        .unwrap();
+    ops_sync.set_fail_many(&[FailStage::SyncParentDir]);
+    let err_sync = reg_sync.rotate("dev-sync").unwrap_err();
+    assert!(
+        err_sync.contains("directory sync failed") && err_sync.contains("preserving backup"),
+        "unexpected sync failure error: {}",
+        err_sync
+    );
+    assert!(reg_sync.is_poisoned());
+    assert!(!reg_sync.authenticate("dev-sync", &tok_sync));
+    assert!(reg_sync.enroll("dev-x".into(), "X".into()).is_err());
+    assert!(
+        reg_path_sync.with_extension("json.bak").exists(),
+        ".bak MUST be preserved when post-replace sync fails"
+    );
+
     // Also test initial creation VerifyFinalAcl + RemoveFile failure -> poisoned!
     let dir2 = dir.join("first-create");
     let reg_path2 = dir2.join("enrolled_devices.json");
@@ -1178,11 +1216,16 @@ fn startup_crash_recovery_handles_corrupt_missing_invalid_acl_and_stale_backup()
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecoveryFailStage {
     None,
+    ValidateBackup,
     StageCopy,
+    SyncStaged,
     ApplyStagedAcl,
     ValidateStaged,
     AtomicReplace,
+    SyncParentDir,
     ValidateRestoredPrimary,
+    RemoveBackup,
+    RemoveTemp,
 }
 
 struct InjectedRecoveryOps {
@@ -1213,19 +1256,29 @@ impl InjectedRecoveryOps {
 
 impl rustrict::server::RecoveryOps for InjectedRecoveryOps {
     fn validate_primary(&self, path: &std::path::Path) -> Result<(), String> {
-        if *self.fail_stage.lock() == RecoveryFailStage::ValidateRestoredPrimary {
+        let stage = *self.fail_stage.lock();
+        if matches!(
+            stage,
+            RecoveryFailStage::SyncParentDir | RecoveryFailStage::ValidateRestoredPrimary
+        ) {
             return Err("Primary remains invalid under persistent validation failure".into());
         }
         self.inner.validate_primary(path)
     }
 
     fn validate_backup(&self, backup: &std::path::Path) -> Result<(), String> {
+        self.check(RecoveryFailStage::ValidateBackup)?;
         self.inner.validate_backup(backup)
     }
 
     fn stage_copy(&self, backup: &std::path::Path, staged: &std::path::Path) -> Result<(), String> {
         self.check(RecoveryFailStage::StageCopy)?;
         self.inner.stage_copy(backup, staged)
+    }
+
+    fn sync_staged(&self, staged: &std::path::Path) -> Result<(), String> {
+        self.check(RecoveryFailStage::SyncStaged)?;
+        self.inner.sync_staged(staged)
     }
 
     fn apply_staged_acl(&self, staged: &std::path::Path) -> Result<(), String> {
@@ -1247,12 +1300,23 @@ impl rustrict::server::RecoveryOps for InjectedRecoveryOps {
         self.inner.atomic_replace(staged, target)
     }
 
+    fn sync_parent_dir(&self, target: &std::path::Path) -> Result<(), String> {
+        self.check(RecoveryFailStage::SyncParentDir)?;
+        self.inner.sync_parent_dir(target)
+    }
+
     fn validate_restored_primary(&self, target: &std::path::Path) -> Result<(), String> {
         self.check(RecoveryFailStage::ValidateRestoredPrimary)?;
         self.inner.validate_restored_primary(target)
     }
 
     fn remove_file(&self, path: &std::path::Path) -> Result<(), String> {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.ends_with(".bak") {
+            self.check(RecoveryFailStage::RemoveBackup)?;
+        } else if name.ends_with(".tmp") {
+            self.check(RecoveryFailStage::RemoveTemp)?;
+        }
         self.inner.remove_file(path)
     }
 }
@@ -1273,16 +1337,20 @@ fn startup_recovery_failure_injection_preserves_backup_and_recovers_on_clean_res
     drop(reg);
 
     for fail_stage in [
+        RecoveryFailStage::ValidateBackup,
         RecoveryFailStage::StageCopy,
+        RecoveryFailStage::SyncStaged,
         RecoveryFailStage::ApplyStagedAcl,
         RecoveryFailStage::ValidateStaged,
         RecoveryFailStage::AtomicReplace,
+        RecoveryFailStage::SyncParentDir,
         RecoveryFailStage::ValidateRestoredPrimary,
     ] {
         // Seed valid .bak and corrupt primary
         std::fs::copy(&reg_path, &bak_path).unwrap();
         #[cfg(windows)]
         rustrict::server::restrict_windows_acl(&bak_path).unwrap();
+        let expected_bak_bytes = std::fs::read(&bak_path).unwrap();
         std::fs::write(&reg_path, "{corrupted primary").unwrap();
 
         let ops = InjectedRecoveryOps::new(fail_stage);
@@ -1295,6 +1363,11 @@ fn startup_recovery_failure_injection_preserves_backup_and_recovers_on_clean_res
             err
         );
         assert!(bak_path.exists(), ".bak MUST remain intact on failure");
+        assert_eq!(
+            std::fs::read(&bak_path).unwrap(),
+            expected_bak_bytes,
+            ".bak contents must remain intact on failure"
+        );
         assert!(
             !recover_tmp.exists(),
             "temporary staging file must not linger after pre-replace failure"
@@ -1315,6 +1388,7 @@ fn startup_recovery_failure_injection_preserves_backup_and_recovers_on_clean_res
         let recovered =
             DeviceRegistry::open_strict_with_recovery_ops(reg_path.clone(), None, &ops).unwrap();
         assert!(recovered.authenticate("dev-inj", &tok));
+        assert_eq!(std::fs::read(&reg_path).unwrap(), expected_bak_bytes);
         assert!(
             !bak_path.exists(),
             ".bak must be removed after verified recovery"
@@ -1323,6 +1397,77 @@ fn startup_recovery_failure_injection_preserves_backup_and_recovers_on_clean_res
         #[cfg(windows)]
         rustrict::server::verify_windows_acl(&reg_path).unwrap();
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_recovery_cleanup_failures_preserve_verified_primary_and_surface_remaining_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "rustrict-startup-cleanup-fail-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let reg_path = dir.join("enrolled_devices.json");
+    let bak_path = reg_path.with_extension("json.bak");
+    let tmp_path = reg_path.with_extension("json.tmp");
+
+    let reg = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+    let (_v, tok) = reg.enroll("dev-clean".into(), "Cleanup".into()).unwrap();
+    drop(reg);
+    let valid_bytes = std::fs::read(&reg_path).unwrap();
+
+    // 1. Failed .bak removal after successful recovery -> recovery still succeeds with verified primary,
+    //    .bak remains on disk, and next clean restart retires stale .bak.
+    std::fs::copy(&reg_path, &bak_path).unwrap();
+    #[cfg(windows)]
+    rustrict::server::restrict_windows_acl(&bak_path).unwrap();
+    std::fs::write(&reg_path, "{corrupted primary").unwrap();
+
+    let ops_rm_bak = InjectedRecoveryOps::new(RecoveryFailStage::RemoveBackup);
+    let recovered =
+        DeviceRegistry::open_strict_with_recovery_ops(reg_path.clone(), None, &ops_rm_bak)
+            .expect("recovery should succeed with verified primary even when .bak cleanup fails");
+    assert!(recovered.authenticate("dev-clean", &tok));
+    assert_eq!(std::fs::read(&reg_path).unwrap(), valid_bytes);
+    assert!(
+        bak_path.exists(),
+        ".bak remains on disk when RemoveBackup fails"
+    );
+    drop(recovered);
+
+    let ops_clean = InjectedRecoveryOps::new(RecoveryFailStage::None);
+    let next_restart =
+        DeviceRegistry::open_strict_with_recovery_ops(reg_path.clone(), None, &ops_clean).unwrap();
+    assert!(next_restart.authenticate("dev-clean", &tok));
+    assert!(
+        !bak_path.exists(),
+        "subsequent clean restart must retire stale .bak"
+    );
+    drop(next_restart);
+
+    // 2. Failed .tmp cleanup on interrupted initial setup -> .tmp remains on disk (not falsely removed)
+    let first_dir = dir.join("interrupted-rm-fail");
+    std::fs::create_dir_all(&first_dir).unwrap();
+    let first_reg = first_dir.join("enrolled_devices.json");
+    let first_tmp = first_reg.with_extension("json.tmp");
+    std::fs::write(&first_tmp, r#"[{"device_id":"phantom","display_name":"p","token_hash_hex":"00","enrolled_at_ms":1,"last_seen_ms":null,"revoked":false,"rotation_count":0}]"#).unwrap();
+    let ops_rm_tmp = InjectedRecoveryOps::new(RecoveryFailStage::RemoveTemp);
+    let r_first =
+        DeviceRegistry::open_strict_with_recovery_ops(first_reg.clone(), None, &ops_rm_tmp)
+            .unwrap();
+    assert!(r_first.list().is_empty());
+    assert!(
+        first_tmp.exists(),
+        ".tmp must remain on disk when RemoveTemp fails"
+    );
+
+    // Also verify RemoveTemp during valid primary startup leaves stale .tmp untouched when cleanup fails
+    std::fs::write(&tmp_path, "stale-tmp").unwrap();
+    let r_valid =
+        DeviceRegistry::open_strict_with_recovery_ops(reg_path.clone(), None, &ops_rm_tmp).unwrap();
+    assert!(r_valid.authenticate("dev-clean", &tok));
+    assert!(tmp_path.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1458,14 +1603,16 @@ fn windows_acl_verifier_rejects_unexpected_ace_and_unprotected_dacl() {
     );
     assert!(rustrict::server::verify_windows_acl_for_sid_str(&file_path, "S-1-5-18").is_err());
 
-    // 7. Duplicate-SID LocalSystem case: [SY, BA, SY] (deduplicated by Windows to [SY, BA])
-    //    must PASS for user=S-1-5-18, while missing BA ([SY, S-1-5-19]) or [SY] alone must FAIL.
-    apply_sddl(
-        &file_path,
-        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;SY)",
-    );
+    // 7. Duplicate-SID LocalSystem case via the ACTUAL ACL-writing path
+    //    (`restrict_windows_acl_for_sid_str`) on both a file and a directory:
+    //    Windows deduplicates [SY, BA, SY] to [SY, BA], which must PASS for user=S-1-5-18.
+    rustrict::server::restrict_windows_acl_for_sid_str(&file_path, "S-1-5-18").unwrap();
     rustrict::server::verify_windows_acl_for_sid_str(&file_path, "S-1-5-18")
-        .expect("LocalSystem duplicate-SID DACL [SY, BA, SY] must pass");
+        .expect("Actual ACL writer for LocalSystem on file must pass verification");
+
+    rustrict::server::restrict_windows_acl_for_sid_str(&sub_dir, "S-1-5-18").unwrap();
+    rustrict::server::verify_windows_acl_for_sid_str(&sub_dir, "S-1-5-18")
+        .expect("Actual ACL writer for LocalSystem on directory must pass verification");
 
     apply_sddl(&file_path, "D:P(A;OICI;FA;;;SY)");
     assert!(
