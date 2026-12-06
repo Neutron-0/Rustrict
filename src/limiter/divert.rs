@@ -45,7 +45,166 @@ unsafe impl Sync for WinDivertHandle {}
 
 pub static QUEUE_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
 pub static POLICY_DROP_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static SEND_OK_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static SEND_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static SEND_PARTIAL_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static DELAYED_SEND_ERROR_COUNT: AtomicU64 = AtomicU64::new(0);
+pub static LAST_SEND_ERROR_CODE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+static LAST_SEND_ERROR_LOG_SECS: AtomicU64 = AtomicU64::new(0);
 pub static LAST_OPENED_FILTER: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ForwardingMetricsSnapshot {
+    pub send_ok: u64,
+    pub send_errors: u64,
+    pub send_partial: u64,
+    pub delayed_send_errors: u64,
+    pub delayed_queue_drops: u64,
+    pub policy_drops: u64,
+    pub last_send_error_code: u32,
+}
+
+#[derive(Default)]
+pub struct SendCounters {
+    pub send_ok: AtomicU64,
+    pub send_errors: AtomicU64,
+    pub send_partial: AtomicU64,
+    pub delayed_send_errors: AtomicU64,
+    pub last_send_error_code: std::sync::atomic::AtomicU32,
+    pub last_log_secs: AtomicU64,
+    pub log_count: AtomicU64,
+}
+
+pub fn forwarding_metrics_snapshot() -> ForwardingMetricsSnapshot {
+    ForwardingMetricsSnapshot {
+        send_ok: SEND_OK_COUNT.load(Ordering::Relaxed),
+        send_errors: SEND_ERROR_COUNT.load(Ordering::Relaxed),
+        send_partial: SEND_PARTIAL_COUNT.load(Ordering::Relaxed),
+        delayed_send_errors: DELAYED_SEND_ERROR_COUNT.load(Ordering::Relaxed),
+        delayed_queue_drops: QUEUE_DROP_COUNT.load(Ordering::Relaxed),
+        policy_drops: POLICY_DROP_COUNT.load(Ordering::Relaxed),
+        last_send_error_code: LAST_SEND_ERROR_CODE.load(Ordering::Relaxed),
+    }
+}
+
+/// Evaluates a packet send operation, verifying both return status and sent byte count,
+/// updating atomic counters, and rate-limiting error logs to at most once per 5 seconds.
+pub fn send_packet_checked_with<F>(
+    expected_len: u32,
+    is_delayed: bool,
+    counters: Option<&SendCounters>,
+    send_op: F,
+) -> bool
+where
+    F: FnOnce(&mut u32) -> (i32, u32),
+{
+    let mut sent_len: u32 = 0;
+    let (res, err_code) = send_op(&mut sent_len);
+    if res != 0 && sent_len == expected_len {
+        SEND_OK_COUNT.fetch_add(1, Ordering::Relaxed);
+        if let Some(c) = counters {
+            c.send_ok.fetch_add(1, Ordering::Relaxed);
+        }
+        return true;
+    }
+
+    if res == 0 {
+        SEND_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+        LAST_SEND_ERROR_CODE.store(err_code, Ordering::Relaxed);
+        if is_delayed {
+            DELAYED_SEND_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(c) = counters {
+            c.send_errors.fetch_add(1, Ordering::Relaxed);
+            c.last_send_error_code.store(err_code, Ordering::Relaxed);
+            if is_delayed {
+                c.delayed_send_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    } else {
+        // WinDivertSend returned nonzero but transmitted fewer/different bytes than expected.
+        SEND_PARTIAL_COUNT.fetch_add(1, Ordering::Relaxed);
+        SEND_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+        if is_delayed {
+            DELAYED_SEND_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(c) = counters {
+            c.send_partial.fetch_add(1, Ordering::Relaxed);
+            c.send_errors.fetch_add(1, Ordering::Relaxed);
+            if is_delayed {
+                c.delayed_send_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last_log = counters
+        .map(|c| c.last_log_secs.load(Ordering::Relaxed))
+        .unwrap_or_else(|| LAST_SEND_ERROR_LOG_SECS.load(Ordering::Relaxed));
+
+    if now_secs.saturating_sub(last_log) >= 5 {
+        let swapped = if let Some(c) = counters {
+            c.last_log_secs
+                .compare_exchange(last_log, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        } else {
+            LAST_SEND_ERROR_LOG_SECS
+                .compare_exchange(last_log, now_secs, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        };
+        if swapped {
+            if let Some(c) = counters {
+                c.log_count.fetch_add(1, Ordering::Relaxed);
+            }
+            if res == 0 {
+                eprintln!(
+                    "[WARN] WinDivertSend{} failed (Win32 error {}, expected {} bytes).",
+                    if is_delayed { " (delayed)" } else { "" },
+                    err_code,
+                    expected_len
+                );
+            } else {
+                eprintln!(
+                    "[WARN] WinDivertSend{} partial/mismatched send ({} of {} bytes).",
+                    if is_delayed { " (delayed)" } else { "" },
+                    sent_len,
+                    expected_len
+                );
+            }
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn send_packet_checked(
+    send_fn: unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *const u8,
+        u32,
+        *mut u32,
+        *const u8,
+    ) -> i32,
+    handle: *mut std::ffi::c_void,
+    pkt_ptr: *const u8,
+    pkt_len: u32,
+    addr_ptr: *const u8,
+    is_delayed: bool,
+) -> bool {
+    send_packet_checked_with(pkt_len, is_delayed, None, |sent_len| {
+        let res = send_fn(handle, pkt_ptr, pkt_len, sent_len as *mut u32, addr_ptr);
+        let err = if res == 0 {
+            windows_sys::Win32::Foundation::GetLastError()
+        } else {
+            0
+        };
+        (res, err)
+    })
+}
 
 pub fn queue_drop_count() -> u64 {
     QUEUE_DROP_COUNT.load(Ordering::SeqCst)
@@ -183,6 +342,7 @@ impl TrafficLimiter {
                 let managed_v6: Vec<Ipv6Addr> = p_inspected_v6.read().iter().copied().collect();
                 if !observe_ipv6_slice(
                     &pkt.data,
+                    &p_tracker,
                     &managed_v6,
                     &p_dns_engine,
                     &p_dns_alerts,
@@ -294,6 +454,7 @@ impl TrafficLimiter {
 
     /// Attaches a shared `CorrelationEngine` (e.g. wired to the Axum `EventBus`).
     pub fn attach_correlation_engine(&self, engine: Arc<CorrelationEngine>) {
+        engine.attach_inspection_metrics(self.inspection_pipeline.metrics());
         *self.correlation.write() = Some(engine);
     }
 
@@ -324,6 +485,7 @@ impl TrafficLimiter {
             let managed_v6 = self.inspected_v6_ips();
             let _ = observe_ipv6_slice(
                 pkt,
+                &self.flow_tracker,
                 &managed_v6,
                 &self.dns_engine,
                 &self.dns_alerts,
@@ -674,8 +836,8 @@ fn observe_ipv4_slice(
         (0, 0)
     };
     let key = FlowKey {
-        src_ip,
-        dst_ip,
+        src_ip: IpAddr::V4(src_ip),
+        dst_ip: IpAddr::V4(dst_ip),
         src_port,
         dst_port,
         proto,
@@ -766,6 +928,7 @@ fn observe_ipv4_slice(
 /// and feeds TCP/UDP/DNS/TLS/QUIC intelligence into `CorrelationEngine`.
 fn observe_ipv6_slice(
     pkt: &[u8],
+    tracker: &Arc<RwLock<FlowTracker>>,
     managed_v6_ips: &[Ipv6Addr],
     dns_engine: &parking_lot::Mutex<crate::defense::DnsAnomalyEngine>,
     dns_alerts: &parking_lot::Mutex<Vec<crate::defense::DnsAnomalyAlert>>,
@@ -888,6 +1051,25 @@ fn observe_ipv6_slice(
     if let Some(corr) = correlation {
         corr.record_packet_flow(tuple.clone(), pkt.len() as u64);
     }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let v6_key = FlowKey {
+        src_ip: IpAddr::V6(src_ip),
+        dst_ip: IpAddr::V6(dst_ip),
+        src_port,
+        dst_port,
+        proto: next_hdr,
+    };
+    let v6_dir = if is_inbound {
+        FlowDirection::Inbound
+    } else {
+        FlowDirection::Outbound
+    };
+    tracker
+        .write()
+        .record_packet(&v6_key, pkt.len() as u64, v6_dir, now_unix);
 
     if next_hdr == 17 && (src_port == 53 || dst_port == 53) && pkt.len() >= offset + 8 {
         let udp_payload = &pkt[offset + 8..];
@@ -1168,21 +1350,25 @@ fn run_windivert_loop(
                             break;
                         }
                         if let Some((h, _, _)) = delay_active_handle.lock().as_ref() {
-                            let _ = unsafe {
-                                send_fn(
+                            unsafe {
+                                send_packet_checked(
+                                    send_fn,
                                     h.0,
                                     pkt.data.as_ptr(),
                                     pkt.data.len() as u32,
-                                    std::ptr::null_mut(),
                                     pkt.addr.as_ptr(),
-                                )
-                            };
+                                    true,
+                                );
+                            }
                             sent = true;
                             break;
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
-                    let _ = sent;
+                    if !sent {
+                        DELAYED_SEND_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+                        SEND_ERROR_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
                     continue;
                 }
 
@@ -1294,15 +1480,16 @@ fn run_windivert_loop(
 
             if read_len < 20 {
                 // Forward short packets unchanged so small frames (<20 bytes) are not lost
-                let _ = unsafe {
-                    send_fn(
+                unsafe {
+                    send_packet_checked(
+                        send_fn,
                         handle,
                         packet_buf.as_ptr(),
                         read_len,
-                        std::ptr::null_mut(),
                         addr_buf.as_ptr(),
-                    )
-                };
+                        false,
+                    );
+                }
                 continue;
             }
 
@@ -1315,15 +1502,16 @@ fn run_windivert_loop(
                 }
                 // Forward non-IPv4 (such as IPv6) unchanged so host IPv6 connectivity is preserved.
                 // (Target-specific IPv6 bandwidth shaping is currently not implemented).
-                let _ = unsafe {
-                    send_fn(
+                unsafe {
+                    send_packet_checked(
+                        send_fn,
                         handle,
                         packet_buf.as_ptr(),
                         read_len,
-                        std::ptr::null_mut(),
                         addr_buf.as_ptr(),
-                    )
-                };
+                        false,
+                    );
+                }
                 continue;
             }
 
@@ -1460,15 +1648,16 @@ fn run_windivert_loop(
             }
 
             // Forward allowed packet immediately
-            let _ = unsafe {
-                send_fn(
+            unsafe {
+                send_packet_checked(
+                    send_fn,
                     handle,
                     packet_buf.as_ptr(),
                     read_len,
-                    std::ptr::null_mut(),
                     addr_buf.as_ptr(),
-                )
-            };
+                    false,
+                );
+            }
         }
 
         // The worker owns the handle and closes it only after recv has returned,

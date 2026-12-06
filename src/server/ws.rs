@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::server::event_bus::EngineEvent;
 use crate::server::routes::{
-    constant_time_eq_str, extract_bearer_token, is_origin_allowed, AppState,
+    constant_time_eq_str, extract_bearer_token, is_origin_allowed, AppState, PeerIp,
 };
 
 #[derive(Deserialize)]
@@ -25,6 +25,7 @@ struct WsAuthFrame {
 
 pub async fn ws_handler(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: HeaderMap,
     mut parts: Parts,
 ) -> Result<axum::response::Response, StatusCode> {
@@ -40,8 +41,8 @@ pub async fn ws_handler(
         None => None,
     };
 
-    // 2. Per-client rate limit on WebSocket upgrade/auth attempts
-    state.check_auth_rate_limit(&headers, None)?;
+    // 2. Per-client rate limit on WebSocket upgrade/auth attempts (shares operator scope with REST)
+    state.check_scoped_auth_rate_limit("operator", &headers, peer_ip)?;
 
     // Reject query-string tokens explicitly to prevent credential leakage in URLs/logs.
     if parts

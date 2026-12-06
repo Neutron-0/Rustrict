@@ -298,7 +298,7 @@ fn test_app_classifier_and_correlation_engine() {
 
 #[tokio::test]
 async fn test_device_registry_and_lab_api_endpoints() {
-    let reg = DeviceRegistry::new(None);
+    let reg = DeviceRegistry::in_memory();
     let (_view, tok1) = reg.enroll("win11-lab".into(), "Lab PC".into()).unwrap();
     assert!(reg.authenticate("win11-lab", &tok1));
     assert!(!reg.authenticate("win11-lab", "wrong-token"));

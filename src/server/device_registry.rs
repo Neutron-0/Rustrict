@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use subtle::ConstantTimeEq;
 
@@ -53,23 +54,84 @@ pub fn default_device_registry_path() -> PathBuf {
     }
 }
 
+pub trait RegistryBackend: Send + Sync {
+    fn persist_json(&self, json: &str) -> Result<(), String>;
+    fn path(&self) -> Option<&Path>;
+}
+
+struct FileRegistryBackend {
+    persistence_path: Option<PathBuf>,
+}
+
+impl RegistryBackend for FileRegistryBackend {
+    fn persist_json(&self, json: &str) -> Result<(), String> {
+        let Some(ref path) = self.persistence_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            #[cfg(windows)]
+            restrict_windows_acl(parent)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, json).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        #[cfg(windows)]
+        if let Err(e) = restrict_windows_acl(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            e.to_string()
+        })?;
+        #[cfg(windows)]
+        restrict_windows_acl(path)?;
+        Ok(())
+    }
+
+    fn path(&self) -> Option<&Path> {
+        self.persistence_path.as_deref()
+    }
+}
+
 pub struct DeviceRegistry {
     records: RwLock<HashMap<String, StoredDeviceRecord>>,
-    persistence_path: Option<PathBuf>,
+    backend: Arc<dyn RegistryBackend>,
 }
 
 impl Default for DeviceRegistry {
     fn default() -> Self {
-        Self::new(None)
+        Self::in_memory()
     }
 }
 
 impl DeviceRegistry {
+    /// Creates an isolated in-memory `DeviceRegistry` (for unit tests only; never used for persistent production state).
+    pub fn in_memory() -> Self {
+        Self {
+            records: RwLock::new(HashMap::new()),
+            backend: Arc::new(FileRegistryBackend {
+                persistence_path: None,
+            }),
+        }
+    }
+
+    /// Creates a `DeviceRegistry` backed by a custom `RegistryBackend` (for deterministic failure-injection tests).
+    pub fn with_backend(backend: Arc<dyn RegistryBackend>) -> Self {
+        Self {
+            records: RwLock::new(HashMap::new()),
+            backend,
+        }
+    }
+
     /// Opens a persistent `DeviceRegistry` and fails closed if an existing registry
     /// file is corrupted or unreadable (never silently replacing it with an empty registry).
     pub fn open_strict(persistence_path: PathBuf) -> Result<Self, String> {
         let mut initial = HashMap::new();
-        // Clean up any leftover temp file from an interrupted write when primary exists or is absent
+        // Clean up any leftover temp file from an interrupted write when primary exists.
         let tmp_path = persistence_path.with_extension("json.tmp");
         if tmp_path.exists() && persistence_path.exists() {
             let _ = std::fs::remove_file(&tmp_path);
@@ -98,29 +160,14 @@ impl DeviceRegistry {
         }
         Ok(Self {
             records: RwLock::new(initial),
-            persistence_path: Some(persistence_path),
+            backend: Arc::new(FileRegistryBackend {
+                persistence_path: Some(persistence_path),
+            }),
         })
     }
 
-    pub fn new(persistence_path: Option<PathBuf>) -> Self {
-        if let Some(path) = persistence_path {
-            Self::open_strict(path.clone()).unwrap_or_else(|err| {
-                eprintln!("[DEVICE REGISTRY ERR] {}", err);
-                Self {
-                    records: RwLock::new(HashMap::new()),
-                    persistence_path: Some(path),
-                }
-            })
-        } else {
-            Self {
-                records: RwLock::new(HashMap::new()),
-                persistence_path: None,
-            }
-        }
-    }
-
     pub fn persistence_path(&self) -> Option<&Path> {
-        self.persistence_path.as_deref()
+        self.backend.path()
     }
 
     pub fn enroll(
@@ -151,11 +198,11 @@ impl DeviceRegistry {
         };
         let view = EnrolledDeviceView::from(&rec);
 
-        {
-            let mut guard = self.records.write();
-            guard.insert(clean_id, rec);
-            self.persist_locked(&guard)?;
-        }
+        let mut guard = self.records.write();
+        let mut staged = guard.clone();
+        staged.insert(clean_id, rec);
+        self.persist_map(&staged)?;
+        *guard = staged;
         Ok((view, raw_token))
     }
 
@@ -163,34 +210,41 @@ impl DeviceRegistry {
         let raw_token = generate_device_token()?;
         let token_hash_hex = hash_token_hex(&raw_token);
         let mut guard = self.records.write();
-        let rec = guard
+        let mut staged = guard.clone();
+        let rec = staged
             .get_mut(device_id)
             .ok_or_else(|| format!("Device '{}' not found", device_id))?;
         rec.token_hash_hex = token_hash_hex;
         rec.revoked = false;
         rec.rotation_count = rec.rotation_count.saturating_add(1);
         let view = EnrolledDeviceView::from(&*rec);
-        self.persist_locked(&guard)?;
+        self.persist_map(&staged)?;
+        *guard = staged;
         Ok((view, raw_token))
     }
 
     pub fn revoke(&self, device_id: &str) -> Result<EnrolledDeviceView, String> {
         let mut guard = self.records.write();
-        let rec = guard
+        let mut staged = guard.clone();
+        let rec = staged
             .get_mut(device_id)
             .ok_or_else(|| format!("Device '{}' not found", device_id))?;
         rec.revoked = true;
         let view = EnrolledDeviceView::from(&*rec);
-        self.persist_locked(&guard)?;
+        self.persist_map(&staged)?;
+        *guard = staged;
         Ok(view)
     }
 
     pub fn remove(&self, device_id: &str) -> Result<(), String> {
         let mut guard = self.records.write();
-        if guard.remove(device_id).is_none() {
+        let mut staged = guard.clone();
+        if staged.remove(device_id).is_none() {
             return Err(format!("Device '{}' not found", device_id));
         }
-        self.persist_locked(&guard)
+        self.persist_map(&staged)?;
+        *guard = staged;
+        Ok(())
     }
 
     pub fn authenticate(&self, device_id: &str, raw_token: &str) -> bool {
@@ -219,29 +273,11 @@ impl DeviceRegistry {
         out
     }
 
-    fn persist_locked(&self, guard: &HashMap<String, StoredDeviceRecord>) -> Result<(), String> {
-        let Some(ref path) = self.persistence_path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            #[cfg(windows)]
-            restrict_windows_acl(parent)?;
-        }
-        let mut list: Vec<&StoredDeviceRecord> = guard.values().collect();
+    fn persist_map(&self, map: &HashMap<String, StoredDeviceRecord>) -> Result<(), String> {
+        let mut list: Vec<&StoredDeviceRecord> = map.values().collect();
         list.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         let json = serde_json::to_string_pretty(&list).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        #[cfg(windows)]
-        restrict_windows_acl(&tmp)?;
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })?;
-        #[cfg(windows)]
-        restrict_windows_acl(path)?;
-        Ok(())
+        self.backend.persist_json(&json)
     }
 }
 

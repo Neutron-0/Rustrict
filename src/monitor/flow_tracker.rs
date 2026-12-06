@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::IpAddr;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct FlowKey {
-    pub src_ip: Ipv4Addr,
-    pub dst_ip: Ipv4Addr,
+    pub src_ip: IpAddr,
+    pub dst_ip: IpAddr,
     pub src_port: u16,
     pub dst_port: u16,
     pub proto: u8,
@@ -13,8 +13,8 @@ pub struct FlowKey {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct CanonicalFlowKey {
-    endpoint_a: (Ipv4Addr, u16),
-    endpoint_b: (Ipv4Addr, u16),
+    endpoint_a: (IpAddr, u16),
+    endpoint_b: (IpAddr, u16),
     proto: u8,
 }
 
@@ -139,9 +139,11 @@ impl FlowTracker {
         self.table.get(&canonical).map(|(_, stats)| stats)
     }
 
-    /// Lists all currently active tracked network flows.
+    /// Lists all currently active tracked network flows (newest first).
     pub fn active_flows(&self) -> Vec<(FlowKey, FlowStats)> {
-        self.table.values().cloned().collect()
+        let mut out: Vec<(FlowKey, FlowStats)> = self.table.values().cloned().collect();
+        out.sort_by_key(|(_, stats)| std::cmp::Reverse(stats.last_seen));
+        out
     }
 
     /// Reaps flows that have been idle longer than the configured timeout.

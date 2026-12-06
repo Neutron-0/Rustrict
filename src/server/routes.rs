@@ -209,19 +209,32 @@ impl AppState {
         headers: &axum::http::HeaderMap,
         peer_ip: Option<std::net::IpAddr>,
     ) -> Result<(), StatusCode> {
-        let client_key = if self.trusted_proxy_mode {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty() && s.len() <= 64)
-                .map(|s| s.to_string())
-        } else {
-            None
-        }
-        .or_else(|| peer_ip.map(|ip| ip.to_string()))
-        .unwrap_or_else(|| "direct-local".to_string());
+        self.check_scoped_auth_rate_limit("operator", headers, peer_ip)
+    }
+
+    pub fn check_scoped_auth_rate_limit(
+        &self,
+        scope: &str,
+        headers: &axum::http::HeaderMap,
+        peer_ip: Option<std::net::IpAddr>,
+    ) -> Result<(), StatusCode> {
+        let forwarded_ip =
+            if self.trusted_proxy_mode && peer_ip.map(|ip| ip.is_loopback()).unwrap_or(true) {
+                headers
+                    .get("x-forwarded-for")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim())
+                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+            } else {
+                None
+            };
+
+        let client_ip = forwarded_ip
+            .or(peer_ip)
+            .map(|ip| ip.to_string())
+            .unwrap_or_else(|| "direct-local".to_string());
+        let client_key = format!("{}:{}", scope, client_ip);
 
         let mut guard = self.auth_rate_windows.lock();
         let now = std::time::Instant::now();
@@ -301,11 +314,33 @@ pub fn constant_time_eq_str(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
+pub struct PeerIp(pub Option<std::net::IpAddr>);
+
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for PeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let ip = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        Ok(PeerIp(ip))
+    }
+}
+
 pub async fn get_status(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Json<StatusResponse> {
-    let authed = verify_bearer_auth(&state, &headers).is_ok();
+    let authed = if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        verify_bearer_auth(&state, &headers, peer_ip).is_ok()
+    } else {
+        state.allow_insecure_dev_mode && state.auth_token.is_none()
+    };
     if authed {
         let hosts = state.hosts.read();
         Json(StatusResponse {
@@ -346,8 +381,12 @@ fn verify_mutation_origin(
     Ok(())
 }
 
-fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
-    state.check_auth_rate_limit(headers, None)?;
+fn verify_bearer_auth(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+    peer_ip: Option<std::net::IpAddr>,
+) -> Result<(), StatusCode> {
+    state.check_scoped_auth_rate_limit("operator", headers, peer_ip)?;
     if let Some(ref expected) = state.auth_token {
         let auth = headers
             .get(axum::http::header::AUTHORIZATION)
@@ -366,9 +405,10 @@ fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Resu
 
 pub async fn post_ws_ticket(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     let origin = headers
         .get(axum::http::header::ORIGIN)
@@ -382,9 +422,10 @@ pub async fn post_ws_ticket(
 
 pub async fn get_hosts(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<Vec<Host>>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     let list = state.hosts.read().clone();
     Ok(Json(list))
 }
@@ -418,10 +459,11 @@ pub struct AgentTelemetryPayload {
 
 pub async fn post_agent_telemetry(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
     Json(payload): Json<AgentTelemetryPayload>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    state.check_auth_rate_limit(&headers, None)?;
+    state.check_scoped_auth_rate_limit("agent", &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     if payload.device_id.is_empty()
         || payload.device_id.len() > 128
@@ -502,9 +544,10 @@ pub struct EnrollDeviceRequest {
 
 pub async fn get_enrolled_devices(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     Ok(Json(serde_json::json!({
         "ok": true,
         "devices": state.device_registry.list(),
@@ -513,11 +556,11 @@ pub async fn get_enrolled_devices(
 
 pub async fn post_enroll_device(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
     Json(req): Json<EnrollDeviceRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    state.check_auth_rate_limit(&headers, None)?;
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     match state
         .device_registry
@@ -537,11 +580,11 @@ pub async fn post_enroll_device(
 
 pub async fn post_rotate_device(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    state.check_auth_rate_limit(&headers, None)?;
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     match state.device_registry.rotate(&id) {
         Ok((device, token)) => Ok(Json(serde_json::json!({
@@ -558,10 +601,11 @@ pub async fn post_rotate_device(
 
 pub async fn post_revoke_device(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     match state.device_registry.revoke(&id) {
         Ok(device) => Ok(Json(serde_json::json!({
@@ -577,10 +621,11 @@ pub async fn post_revoke_device(
 
 pub async fn delete_device(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     match state.device_registry.remove(&id) {
         Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
@@ -590,9 +635,10 @@ pub async fn delete_device(
 
 pub async fn get_intelligence_snapshot(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<CorrelationSnapshot>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     Ok(Json(state.correlation.snapshot()))
 }
 
@@ -603,9 +649,10 @@ pub struct LabRunRequest {
 
 pub async fn get_lab_status(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     let active = *state.lab_manager.active.read();
     let runs: Vec<LabRunReport> = state.lab_manager.runs.read().iter().cloned().collect();
     Ok(Json(serde_json::json!({
@@ -617,10 +664,11 @@ pub async fn get_lab_status(
 
 pub async fn post_lab_run(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
     Json(req): Json<LabRunRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     match run_lab_simulation(req.profile).await {
         Ok(report) => {
@@ -668,9 +716,10 @@ pub async fn post_lab_run(
 
 pub async fn post_lab_stop(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     state.lab_manager.stop();
     Ok(Json(serde_json::json!({
@@ -681,9 +730,10 @@ pub async fn post_lab_stop(
 
 pub async fn get_router_status(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     if let Some(ref engine) = state.router_engine {
         let inventory = engine.get_inventory();
         let active_provider = inventory
@@ -706,9 +756,10 @@ pub async fn get_router_status(
 
 pub async fn get_router_devices(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     if let Some(ref engine) = state.router_engine {
         match engine.list_devices() {
             Ok(devices) => Ok(Json(serde_json::json!({
@@ -732,9 +783,10 @@ pub async fn get_router_devices(
 
 pub async fn get_router_policies(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     if let Some(ref engine) = state.router_engine {
         let policies = engine.list_unified_policies();
         Ok(Json(serde_json::json!({
@@ -751,9 +803,10 @@ pub async fn get_router_policies(
 
 pub async fn post_router_snapshot(
     State(state): State<Arc<AppState>>,
+    PeerIp(peer_ip): PeerIp,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    verify_bearer_auth(&state, &headers)?;
+    verify_bearer_auth(&state, &headers, peer_ip)?;
     verify_mutation_origin(&state, &headers)?;
     if let Some(ref engine) = state.router_engine {
         let report = engine.run_diagnostics();

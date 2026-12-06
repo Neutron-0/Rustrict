@@ -3418,34 +3418,13 @@ impl RustrictCli {
         let flows = self.limiter.snapshot_flows();
         if flows.is_empty() {
             println!(
-                "  {} No live WinDivert flows captured yet (enable MITM 'limit' or 'block' on a target to inspect forwarded packets).",
+                "  {} No live WinDivert flows captured yet (enable MITM 'inspect'/'limit'/'block' or 'inspect6' on a target to inspect forwarded packets).",
                 "[INFO]".cyan().bold()
             );
             return;
         }
 
-        println!(
-            "  {:<22} {:<22} {:<8} {:<12} {:<12} Packets",
-            "Source", "Destination", "Proto", "Tx Bytes", "Rx Bytes"
-        );
-        println!("  {}", "-".repeat(88));
-        for (k, s) in flows {
-            let proto_str = match k.proto {
-                6 => "TCP",
-                17 => "UDP",
-                1 => "ICMP",
-                _ => "IP",
-            };
-            println!(
-                "  {:<22} {:<22} {:<8} {:<12} {:<12} {}",
-                format!("{}:{}", k.src_ip, k.src_port).bright_white(),
-                format!("{}:{}", k.dst_ip, k.dst_port).bright_cyan(),
-                proto_str,
-                s.bytes_sent,
-                s.bytes_recv,
-                s.packets_sent + s.packets_recv
-            );
-        }
+        print!("{}", format_flows_table(&flows));
     }
 
     pub fn handle_alerts(&mut self, args: &[&str]) {
@@ -5755,4 +5734,47 @@ pub fn resolve_targets(hosts: &[Host], arg: &str) -> Result<Vec<usize>, String> 
     }
 
     Ok(ids)
+}
+
+fn format_flow_endpoint(ip: std::net::IpAddr, port: u16) -> String {
+    if ip.is_ipv6() {
+        format!("[{}]:{}", ip, port)
+    } else {
+        format!("{}:{}", ip, port)
+    }
+}
+
+pub fn format_flows_table(
+    flows: &[(crate::monitor::FlowKey, crate::monitor::FlowStats)],
+) -> String {
+    let mut out = String::new();
+    use std::fmt::Write as _;
+    let _ = writeln!(
+        out,
+        "  {:<28} {:<28} {:<8} {:<12} {:<12} Packets",
+        "Source", "Destination", "Proto", "Tx Bytes", "Rx Bytes"
+    );
+    let _ = writeln!(out, "  {}", "-".repeat(100));
+    for (k, s) in flows {
+        let proto_str = match k.proto {
+            6 => "TCP",
+            17 => "UDP",
+            1 => "ICMP",
+            58 => "ICMPv6",
+            _ => "IP",
+        };
+        let src = format_flow_endpoint(k.src_ip, k.src_port);
+        let dst = format_flow_endpoint(k.dst_ip, k.dst_port);
+        let _ = writeln!(
+            out,
+            "  {:<28} {:<28} {:<8} {:<12} {:<12} {}",
+            src,
+            dst,
+            proto_str,
+            s.bytes_sent,
+            s.bytes_recv,
+            s.packets_sent + s.packets_recv
+        );
+    }
+    out
 }

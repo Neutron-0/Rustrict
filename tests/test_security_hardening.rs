@@ -459,3 +459,266 @@ fn cli_inspect6_and_uninspect6_update_dry_run_filter_and_reject_invalid() {
     cli.dispatch_command("uninspect6 fd00::50");
     assert!(cli.inspected_v6_ips().is_empty());
 }
+
+struct ToggleFailBackend {
+    fail_next: std::sync::atomic::AtomicBool,
+    writes: parking_lot::Mutex<Vec<String>>,
+}
+
+impl ToggleFailBackend {
+    fn new(fail_next: bool) -> Self {
+        Self {
+            fail_next: std::sync::atomic::AtomicBool::new(fail_next),
+            writes: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn set_fail(&self, fail: bool) {
+        self.fail_next
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl rustrict::server::RegistryBackend for ToggleFailBackend {
+    fn persist_json(&self, json: &str) -> Result<(), String> {
+        if self.fail_next.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("Injected disk/ACL persistence failure".into());
+        }
+        self.writes.lock().push(json.to_string());
+        Ok(())
+    }
+
+    fn path(&self) -> Option<&std::path::Path> {
+        None
+    }
+}
+
+#[test]
+fn device_registry_mutations_are_transactional_and_preserve_old_tokens_on_failure() {
+    let backend = Arc::new(ToggleFailBackend::new(false));
+    let reg = DeviceRegistry::with_backend(backend.clone());
+
+    // 1. Enrollment success
+    let (v1, tok1) = reg.enroll("dev-tx".into(), "TX Device".into()).unwrap();
+    assert_eq!(v1.rotation_count, 0);
+    assert!(reg.authenticate("dev-tx", &tok1));
+
+    // 2. Enrollment persistence failure leaves no partial in-memory record
+    backend.set_fail(true);
+    assert!(reg.enroll("dev-fail".into(), "Fail".into()).is_err());
+    assert!(reg.list().iter().all(|d| d.device_id != "dev-fail"));
+
+    // 3. Rotation persistence failure preserves old token & rotation_count
+    assert!(reg.rotate("dev-tx").is_err());
+    assert!(reg.authenticate("dev-tx", &tok1));
+    assert_eq!(reg.list()[0].rotation_count, 0);
+
+    // 4. Revocation persistence failure preserves active status
+    assert!(reg.revoke("dev-tx").is_err());
+    assert!(reg.authenticate("dev-tx", &tok1));
+    assert!(!reg.list()[0].revoked);
+
+    // 5. Removal persistence failure preserves record
+    assert!(reg.remove("dev-tx").is_err());
+    assert_eq!(reg.list().len(), 1);
+
+    // 6. Recovery: rotation succeeds when persistence succeeds; old token invalidated, new works
+    backend.set_fail(false);
+    let (v2, tok2) = reg.rotate("dev-tx").unwrap();
+    assert_eq!(v2.rotation_count, 1);
+    assert!(!reg.authenticate("dev-tx", &tok1));
+    assert!(reg.authenticate("dev-tx", &tok2));
+
+    // 7. Revocation + removal succeed cleanly
+    let v3 = reg.revoke("dev-tx").unwrap();
+    assert!(v3.revoked);
+    assert!(!reg.authenticate("dev-tx", &tok2));
+    reg.remove("dev-tx").unwrap();
+    assert!(reg.list().is_empty());
+}
+
+#[tokio::test]
+async fn live_tls_server_propagates_distinct_peer_ips_and_ignores_spoofed_xff() {
+    let (dir, cert_path, key_path) = write_temp_tls_files("rate-limit-peers");
+    let bus = EventBus::new(16);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState::new(bus, hosts, Some("op-secret".into()), None));
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let cfg = ControllerBindConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        allow_remote: false,
+        tls: Some(ControllerTlsConfig {
+            cert_pem_path: cert_path,
+            key_pem_path: key_path,
+        }),
+        trusted_proxy_mode: false,
+    };
+
+    let srv_state = Arc::clone(&state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = run_server_with_config(cfg, srv_state).await;
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let connector = build_tls_connector();
+    let server_name = ServerName::try_from("localhost").unwrap();
+
+    // Helper: sends a GET /api/hosts over TLS from a specific local source IP (127.0.0.1 vs 127.0.0.2)
+    async fn send_hosts_from(
+        source_ip: Ipv4Addr,
+        port: u16,
+        spoofed_xff: Option<&str>,
+        connector: &tokio_rustls::TlsConnector,
+        server_name: &ServerName<'static>,
+    ) -> u16 {
+        let sock = tokio::net::TcpSocket::new_v4().unwrap();
+        sock.bind(SocketAddr::new(IpAddr::V4(source_ip), 0))
+            .unwrap();
+        let tcp = sock
+            .connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            .await
+            .unwrap();
+        let mut tls = connector.connect(server_name.clone(), tcp).await.unwrap();
+        let xff_hdr = spoofed_xff
+            .map(|v| format!("X-Forwarded-For: {}\r\n", v))
+            .unwrap_or_default();
+        let req = format!(
+            "GET /api/hosts HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer op-secret\r\n{}Connection: close\r\n\r\n",
+            port, xff_hdr
+        );
+        tls.write_all(req.as_bytes()).await.unwrap();
+        tls.flush().await.unwrap();
+        let mut resp = String::new();
+        tls.read_to_string(&mut resp).await.unwrap();
+        let status_line = resp.lines().next().unwrap_or("");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0)
+    }
+
+    // Client A (127.0.0.1) sends 120 requests with varying spoofed X-Forwarded-For headers.
+    // Because trusted_proxy_mode == false, all 120 hit 127.0.0.1's bucket; #121 is 429!
+    for i in 0..120u32 {
+        let spoof = format!("198.51.100.{}", (i % 200) + 1);
+        let code = send_hosts_from(
+            Ipv4Addr::new(127, 0, 0, 1),
+            port,
+            Some(&spoof),
+            &connector,
+            &server_name,
+        )
+        .await;
+        assert_eq!(code, 200, "req {} from client A should succeed", i);
+    }
+    let blocked = send_hosts_from(
+        Ipv4Addr::new(127, 0, 0, 1),
+        port,
+        Some("198.51.100.250"),
+        &connector,
+        &server_name,
+    )
+    .await;
+    assert_eq!(blocked, 429, "Client A should be rate-limited at 429");
+
+    // Client B (127.0.0.2) MUST remain unaffected and return 200!
+    let client_b = send_hosts_from(
+        Ipv4Addr::new(127, 0, 0, 2),
+        port,
+        None,
+        &connector,
+        &server_name,
+    )
+    .await;
+    assert_eq!(client_b, 200, "Client B must have an independent bucket");
+
+    srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn intelligence_snapshot_exposes_real_pipeline_and_forwarding_metrics() {
+    let bus = EventBus::new(16);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState::new(
+        bus,
+        hosts,
+        Some("metrics-secret".into()),
+        None,
+    ));
+
+    let limiter = rustrict::limiter::divert::TrafficLimiter::new();
+    limiter.attach_correlation_engine(Arc::clone(&state.correlation));
+    // Feed a malformed short packet into the real InspectionPipeline
+    assert!(limiter.enqueue_inspection(&[0x45, 0x00, 0x01]));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let app = create_app(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{}/api/intelligence/snapshot", addr))
+        .bearer_auth("metrics-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["inspection_metrics"]["queue_capacity"], 2048);
+    assert!(body["inspection_metrics"]["enqueued"].as_u64().unwrap() >= 1);
+    assert!(
+        body["inspection_metrics"]["malformed_packets"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    assert!(body["forwarding_metrics"]["send_ok"].is_number());
+    assert!(body["forwarding_metrics"]["send_errors"].is_number());
+}
+
+#[test]
+fn windivert_send_checked_accounts_ok_failed_partial_delayed_and_rate_limits_logs() {
+    use rustrict::limiter::divert::{send_packet_checked_with, SendCounters};
+    use std::sync::atomic::Ordering;
+
+    let c = SendCounters::default();
+
+    // 1. Success
+    assert!(send_packet_checked_with(64, false, Some(&c), |sent| {
+        *sent = 64;
+        (1, 0)
+    }));
+    assert_eq!(c.send_ok.load(Ordering::Relaxed), 1);
+    assert_eq!(c.send_errors.load(Ordering::Relaxed), 0);
+
+    // 2. Failure (res == 0) + rate-limited logging across burst
+    for _ in 0..10 {
+        assert!(!send_packet_checked_with(64, false, Some(&c), |_| (0, 87)));
+    }
+    assert_eq!(c.send_errors.load(Ordering::Relaxed), 10);
+    assert_eq!(c.last_send_error_code.load(Ordering::Relaxed), 87);
+    assert_eq!(c.log_count.load(Ordering::Relaxed), 1);
+
+    // 3. Partial send (res == 1, sent_len < expected)
+    assert!(!send_packet_checked_with(128, true, Some(&c), |sent| {
+        *sent = 64;
+        (1, 0)
+    }));
+    assert_eq!(c.send_partial.load(Ordering::Relaxed), 1);
+    assert_eq!(c.delayed_send_errors.load(Ordering::Relaxed), 1);
+}

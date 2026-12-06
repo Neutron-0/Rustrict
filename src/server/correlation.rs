@@ -1,15 +1,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
+use crate::limiter::divert::{forwarding_metrics_snapshot, ForwardingMetricsSnapshot};
 use crate::monitor::{
     AppClassification, AppClassifier, ClassificationEvidence, ClassificationInput, ConfidenceLevel,
-    DnsMessageKind, DnsObservation, QuicCryptoStatus, QuicInitialMetadata, SniStatus,
-    TlsClientHelloMetadata,
+    DnsMessageKind, DnsObservation, InspectionMetrics, InspectionMetricsSnapshot, QuicCryptoStatus,
+    QuicInitialMetadata, SniStatus, TlsClientHelloMetadata,
 };
 use crate::server::event_bus::{
     AgentProcessTelemetryPayload, AppActivityDetectedPayload, DnsObservedPayload,
@@ -79,6 +81,12 @@ pub struct CorrelationSnapshot {
     pub enrolled_device_ips: HashMap<String, String>,
     pub total_events_published: u64,
     pub suppressed_duplicates: u64,
+    #[serde(default)]
+    pub snapshot_timestamp_ms: u64,
+    #[serde(default)]
+    pub inspection_metrics: Option<InspectionMetricsSnapshot>,
+    #[serde(default)]
+    pub forwarding_metrics: ForwardingMetricsSnapshot,
 }
 
 struct InnerState {
@@ -108,6 +116,7 @@ pub struct CorrelationEngine {
     event_bus: Option<EventBus>,
     event_seq: AtomicU64,
     suppressed_duplicates: AtomicU64,
+    inspection_metrics: RwLock<Option<Arc<InspectionMetrics>>>,
 }
 
 impl CorrelationEngine {
@@ -130,7 +139,12 @@ impl CorrelationEngine {
             event_bus,
             event_seq: AtomicU64::new(1),
             suppressed_duplicates: AtomicU64::new(0),
+            inspection_metrics: RwLock::new(None),
         }
+    }
+
+    pub fn attach_inspection_metrics(&self, metrics: Arc<InspectionMetrics>) {
+        *self.inspection_metrics.write() = Some(metrics);
     }
 
     fn next_event_id(&self) -> String {
@@ -630,12 +644,20 @@ impl CorrelationEngine {
             .iter()
             .map(|(ip, id)| (ip.to_string(), id.clone()))
             .collect();
+        let inspection_metrics = self
+            .inspection_metrics
+            .read()
+            .as_ref()
+            .map(|m| m.snapshot());
         CorrelationSnapshot {
             flows,
             recent_events: inner.recent_events.iter().cloned().collect(),
             enrolled_device_ips,
             total_events_published: self.event_seq.load(Ordering::Relaxed).saturating_sub(1),
             suppressed_duplicates: self.suppressed_duplicates.load(Ordering::Relaxed),
+            snapshot_timestamp_ms: now_ms(),
+            inspection_metrics,
+            forwarding_metrics: forwarding_metrics_snapshot(),
         }
     }
 }

@@ -10,6 +10,7 @@ pub use correlation::{
 };
 pub use device_registry::{
     default_device_registry_path, restrict_windows_acl, DeviceRegistry, EnrolledDeviceView,
+    RegistryBackend,
 };
 pub use event_bus::{EngineEvent, EventBus};
 pub use routes::{create_app, AppState, LabManager, StatusResponse, WsTicketStore};
@@ -214,7 +215,7 @@ pub async fn run_server_with_config(
             local_addr
         );
         loop {
-            let (tcp_stream, _peer) = listener.accept().await?;
+            let (tcp_stream, peer) = listener.accept().await?;
             let tls_acceptor = tls_acceptor.clone();
             let app = app.clone();
             tokio::spawn(async move {
@@ -225,7 +226,9 @@ pub async fn run_server_with_config(
                 let hyper_svc = TowerToHyperService::new(tower::service_fn(
                     move |req: axum::http::Request<hyper::body::Incoming>| {
                         let mut app = app.clone();
-                        let req = req.map(axum::body::Body::new);
+                        let mut req = req.map(axum::body::Body::new);
+                        req.extensions_mut()
+                            .insert(axum::extract::ConnectInfo(peer));
                         async move { app.call(req).await }
                     },
                 ));
