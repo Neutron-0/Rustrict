@@ -47,7 +47,10 @@ pub async fn ws_handler(
     if parts
         .uri
         .query()
-        .map(|q| q.split('&').any(|kv| kv.starts_with("token=") || kv.starts_with("ticket=")))
+        .map(|q| {
+            q.split('&')
+                .any(|kv| kv.starts_with("token=") || kv.starts_with("ticket="))
+        })
         .unwrap_or(false)
     {
         return Err(StatusCode::UNAUTHORIZED);
