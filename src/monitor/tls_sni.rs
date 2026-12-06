@@ -590,14 +590,46 @@ impl PendingHandshakeBuffer {
         }
     }
 
+    fn insert_segment(&mut self, rel: u32, payload: &[u8], max_bytes: usize) -> Result<bool, ()> {
+        let rel_usize = rel as usize;
+        if rel_usize >= max_bytes || rel_usize.saturating_add(payload.len()) > max_bytes {
+            return Err(());
+        }
+        if let Some(existing) = self.segments.get(&rel) {
+            if existing.len() >= payload.len() {
+                if &existing[..payload.len()] == payload {
+                    return Ok(false);
+                }
+                return Err(());
+            } else {
+                if &payload[..existing.len()] != existing.as_slice() {
+                    return Err(());
+                }
+                let growth = payload.len() - existing.len();
+                if self.total_bytes.saturating_add(growth) > max_bytes {
+                    return Err(());
+                }
+                self.total_bytes += growth;
+                self.segments.insert(rel, payload.to_vec());
+                return Ok(true);
+            }
+        }
+        if self.total_bytes.saturating_add(payload.len()) > max_bytes {
+            return Err(());
+        }
+        self.total_bytes += payload.len();
+        self.segments.insert(rel, payload.to_vec());
+        Ok(true)
+    }
+
     fn promote_early(&mut self, base: u32, max_bytes: usize) -> bool {
         let early = std::mem::take(&mut self.early_segments);
+        self.total_bytes = self.segments.values().map(|v| v.len()).sum();
         for (raw_seq, data) in early {
             let rel = raw_seq.wrapping_sub(base);
-            if (rel as usize) >= max_bytes || (rel as usize) + data.len() > max_bytes {
+            if self.insert_segment(rel, &data, max_bytes).is_err() {
                 return false;
             }
-            self.segments.entry(rel).or_insert(data);
         }
         true
     }
@@ -720,12 +752,6 @@ impl TcpHandshakeReassembler {
         let entry = self.pending.get_mut(&flow)?;
         entry.last_updated = now;
 
-        if entry.total_bytes + tcp_payload.len() > self.max_bytes_per_flow {
-            self.pending.remove(&flow);
-            self.suppressed_non_tls.insert(flow);
-            return None;
-        }
-
         let looks_like_tls_handshake_start = tcp_payload.len() >= 3
             && tcp_payload[0] == 0x16
             && matches!(
@@ -744,7 +770,35 @@ impl TcpHandshakeReassembler {
                 }
             } else {
                 // Might be an out-of-order segment arriving before segment 1; buffer boundedly.
-                if entry.early_segments.len() >= 4 {
+                for (existing_seq, existing_data) in &mut entry.early_segments {
+                    if *existing_seq == seq {
+                        if existing_data.len() >= tcp_payload.len() {
+                            if &existing_data[..tcp_payload.len()] == tcp_payload {
+                                return None;
+                            }
+                            self.pending.remove(&flow);
+                            self.suppressed_non_tls.insert(flow);
+                            return None;
+                        } else if &tcp_payload[..existing_data.len()] == existing_data.as_slice() {
+                            let growth = tcp_payload.len() - existing_data.len();
+                            if entry.total_bytes.saturating_add(growth) > self.max_bytes_per_flow {
+                                self.pending.remove(&flow);
+                                self.suppressed_non_tls.insert(flow);
+                                return None;
+                            }
+                            entry.total_bytes += growth;
+                            *existing_data = tcp_payload.to_vec();
+                            return None;
+                        } else {
+                            self.pending.remove(&flow);
+                            self.suppressed_non_tls.insert(flow);
+                            return None;
+                        }
+                    }
+                }
+                if entry.early_segments.len() >= 4
+                    || entry.total_bytes.saturating_add(tcp_payload.len()) > self.max_bytes_per_flow
+                {
                     self.pending.remove(&flow);
                     self.suppressed_non_tls.insert(flow);
                     return None;
@@ -756,33 +810,16 @@ impl TcpHandshakeReassembler {
         }
 
         let base = entry.base_seq?;
-        let rel_off = seq.wrapping_sub(base) as usize;
-        if rel_off >= self.max_bytes_per_flow
-            || rel_off + tcp_payload.len() > self.max_bytes_per_flow
-        {
-            self.pending.remove(&flow);
-            self.suppressed_non_tls.insert(flow);
-            return None;
-        }
-
-        let rel_u32 = rel_off as u32;
-        if let Some(existing) = entry.segments.get(&rel_u32) {
-            if existing.as_slice() == tcp_payload {
-                // Exact duplicate retransmission: ignore idempotently
-                return None;
-            } else if existing.len() >= tcp_payload.len() {
-                if &existing[..tcp_payload.len()] == tcp_payload {
-                    return None;
-                }
-                // Conflicting retransmission at same offset
+        let rel_off = seq.wrapping_sub(base);
+        match entry.insert_segment(rel_off, tcp_payload, self.max_bytes_per_flow) {
+            Ok(false) => return None,
+            Ok(true) => {}
+            Err(()) => {
                 self.pending.remove(&flow);
                 self.suppressed_non_tls.insert(flow);
                 return None;
             }
         }
-
-        entry.total_bytes += tcp_payload.len();
-        entry.segments.insert(rel_u32, tcp_payload.to_vec());
 
         let assembled = match entry.assemble_contiguous() {
             Ok(buf) => buf,
@@ -818,5 +855,175 @@ impl TcpHandshakeReassembler {
             .retain(|_, v| now.saturating_duration_since(v.last_updated) <= ttl);
         self.completed
             .retain(|_, ts| now.saturating_duration_since(*ts) <= Duration::from_secs(300));
+    }
+}
+
+#[cfg(test)]
+mod reassembler_tests {
+    use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    fn test_flow(port: u16) -> TcpFlowId {
+        TcpFlowId {
+            src_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)),
+            src_port: port,
+            dst_ip: IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+            dst_port: 443,
+        }
+    }
+
+    fn build_client_hello(sni: &str) -> Vec<u8> {
+        let sni_bytes = sni.as_bytes();
+        let server_name_entry_len = 1 + 2 + sni_bytes.len();
+        let server_name_list_len = server_name_entry_len;
+        let sni_ext_data_len = 2 + server_name_list_len;
+        let sni_ext_len = 4 + sni_ext_data_len;
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        body.extend_from_slice(&[0xAA; 32]); // Random
+        body.push(0x00); // Session ID len
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // Cipher suites
+        body.extend_from_slice(&[0x01, 0x00]); // Compression methods
+        body.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+        body.extend_from_slice(&[0x00, 0x00]); // server_name ext
+        body.extend_from_slice(&(sni_ext_data_len as u16).to_be_bytes());
+        body.extend_from_slice(&(server_name_list_len as u16).to_be_bytes());
+        body.push(0x00); // host_name
+        body.extend_from_slice(&(sni_bytes.len() as u16).to_be_bytes());
+        body.extend_from_slice(sni_bytes);
+
+        let hs_len = body.len();
+        let mut hs = vec![
+            0x01,
+            ((hs_len >> 16) & 0xff) as u8,
+            ((hs_len >> 8) & 0xff) as u8,
+            (hs_len & 0xff) as u8,
+        ];
+        hs.extend_from_slice(&body);
+
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+        record
+    }
+
+    #[test]
+    fn shorter_then_longer_identical_overlap_succeeds() {
+        let mut r = TcpHandshakeReassembler::new(32, 4096, Duration::from_secs(10));
+        let now = Instant::now();
+        let ch = build_client_hello("example.com");
+        let flow = test_flow(50001);
+        assert!(r
+            .feed_segment_with_seq(flow, 1000, &ch[..10], now)
+            .is_none());
+        assert!(r
+            .feed_segment_with_seq(flow, 1000, &ch[..25], now)
+            .is_none());
+        let parsed = r
+            .feed_segment_with_seq(flow, 1025, &ch[25..], now)
+            .expect("should parse");
+        assert_eq!(parsed.sni.as_deref(), Some("example.com"));
+    }
+
+    #[test]
+    fn shorter_then_longer_conflicting_overlap_rejects() {
+        let mut r = TcpHandshakeReassembler::new(32, 4096, Duration::from_secs(10));
+        let now = Instant::now();
+        let ch = build_client_hello("conflict.example");
+        let flow = test_flow(50002);
+        assert!(r
+            .feed_segment_with_seq(flow, 1000, &ch[..10], now)
+            .is_none());
+        let mut mutated = ch[..25].to_vec();
+        mutated[7] ^= 0xff;
+        assert!(r.feed_segment_with_seq(flow, 1000, &mutated, now).is_none());
+        assert!(r.suppressed_non_tls.contains(&flow));
+    }
+
+    #[test]
+    fn longer_then_shorter_identical_and_conflicting() {
+        let mut r = TcpHandshakeReassembler::new(32, 4096, Duration::from_secs(10));
+        let now = Instant::now();
+        let ch = build_client_hello("shorter.example");
+        let f1 = test_flow(50003);
+        assert!(r.feed_segment_with_seq(f1, 2000, &ch[..25], now).is_none());
+        assert!(r.feed_segment_with_seq(f1, 2000, &ch[..10], now).is_none());
+        let parsed = r
+            .feed_segment_with_seq(f1, 2025, &ch[25..], now)
+            .expect("should parse");
+        assert_eq!(parsed.sni.as_deref(), Some("shorter.example"));
+
+        let f2 = test_flow(50004);
+        assert!(r.feed_segment_with_seq(f2, 2000, &ch[..25], now).is_none());
+        let mut bad = ch[..10].to_vec();
+        bad[8] ^= 0xff;
+        assert!(r.feed_segment_with_seq(f2, 2000, &bad, now).is_none());
+        assert!(r.suppressed_non_tls.contains(&f2));
+    }
+
+    #[test]
+    fn duplicate_retransmissions_do_not_inflate_total_bytes() {
+        let mut r = TcpHandshakeReassembler::new(32, 512, Duration::from_secs(10));
+        let now = Instant::now();
+        let ch = build_client_hello("dup.example");
+        assert!(ch.len() < 512);
+        let flow = test_flow(50005);
+        assert!(r
+            .feed_segment_with_seq(flow, 3000, &ch[..30], now)
+            .is_none());
+        for _ in 0..30 {
+            assert!(r
+                .feed_segment_with_seq(flow, 3000, &ch[..30], now)
+                .is_none());
+        }
+        let parsed = r
+            .feed_segment_with_seq(flow, 3030, &ch[30..], now)
+            .expect("should parse");
+        assert_eq!(parsed.sni.as_deref(), Some("dup.example"));
+    }
+
+    #[test]
+    fn early_out_of_order_duplicate_and_conflict() {
+        let mut r = TcpHandshakeReassembler::new(32, 4096, Duration::from_secs(10));
+        let now = Instant::now();
+        let ch = build_client_hello("ooo.example");
+        let flow = test_flow(50006);
+        assert!(r
+            .feed_segment_with_seq(flow, 4020, &ch[20..], now)
+            .is_none());
+        assert!(r
+            .feed_segment_with_seq(flow, 4020, &ch[20..], now)
+            .is_none());
+        let parsed = r
+            .feed_segment_with_seq(flow, 4000, &ch[..20], now)
+            .expect("should assemble");
+        assert_eq!(parsed.sni.as_deref(), Some("ooo.example"));
+
+        let f_bad = test_flow(50007);
+        assert!(r
+            .feed_segment_with_seq(f_bad, 4020, &ch[20..30], now)
+            .is_none());
+        let mut bad = ch[20..35].to_vec();
+        bad[2] ^= 0xff;
+        assert!(r.feed_segment_with_seq(f_bad, 4020, &bad, now).is_none());
+        assert!(r.suppressed_non_tls.contains(&f_bad));
+    }
+
+    #[test]
+    fn seq_wraparound_and_duplicate_completion_suppression() {
+        let mut r = TcpHandshakeReassembler::new(32, 4096, Duration::from_secs(10));
+        let now = Instant::now();
+        let ch = build_client_hello("wrap.example");
+        let flow = test_flow(50008);
+        let base = u32::MAX - 10;
+        assert!(r
+            .feed_segment_with_seq(flow, base, &ch[..20], now)
+            .is_none());
+        let parsed = r
+            .feed_segment_with_seq(flow, base.wrapping_add(20), &ch[20..], now)
+            .expect("should parse across wrap");
+        assert_eq!(parsed.sni.as_deref(), Some("wrap.example"));
+        assert!(r.feed_segment_with_seq(flow, base, &ch, now).is_none());
     }
 }

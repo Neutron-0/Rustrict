@@ -278,14 +278,15 @@ async fn test_ws_origin_and_auth_validation() {
         .unwrap();
     assert_eq!(resp.status(), 403);
 
-    // 2. Valid local origin without token -> 401 Unauthorized
+    // 2. Valid local origin without Bearer header and without WS upgrade headers -> 400 Bad Request
+    // (Browser WS clients upgrade first and authenticate via first-frame single-use ticket.)
     let resp = client
         .get(&url)
         .header("Origin", "http://127.0.0.1:3000")
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 401);
+    assert_eq!(resp.status(), 400);
 
     // 3. Query string token is strictly REJECTED (Finding 4 remediation) -> 401 Unauthorized
     let query_token_url = format!("http://{}/api/ws?token=ws-secret-key", addr);
@@ -321,12 +322,16 @@ async fn test_fail_closed_when_auth_token_missing_and_remote_bind_guard() {
     let remote_cfg = ControllerBindConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 3001),
         allow_remote: false,
+        tls: None,
+        trusted_proxy_mode: false,
     };
     assert!(validate_controller_bind(&remote_cfg, &state).is_err());
 
     let remote_no_auth = ControllerBindConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 3001),
         allow_remote: true,
+        tls: None,
+        trusted_proxy_mode: false,
     };
     assert!(validate_controller_bind(&remote_no_auth, &state).is_err());
 

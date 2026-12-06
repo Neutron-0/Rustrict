@@ -267,36 +267,26 @@ fn main() {
         let standalone_engine = std::sync::Arc::new(
             rustrict::gateway::admin::PolicyExecutionEngine::new(standalone_registry),
         );
-        let token = std::env::var("RUSTRICT_API_TOKEN").unwrap_or_else(|_| {
-            let mut buf = [0u8; 32];
-            getrandom::getrandom(&mut buf).expect("CSPRNG failed to generate API auth token");
-            buf.iter().map(|b| format!("{:02x}", b)).collect()
-        });
-        println!(
-            "{} API Bearer Auth Token: {}",
-            "[SERVER AUTH]".bright_cyan().bold(),
-            token.bright_yellow().bold()
-        );
-        let app_state = std::sync::Arc::new(rustrict::server::AppState::new(
+        let (bind_cfg, app_state) = match build_controller_runtime_state(
+            port,
             event_bus,
             hosts_state,
-            Some(token),
             Some(standalone_engine),
-        ));
-        let bind_ip: std::net::IpAddr = std::env::var("RUSTRICT_BIND_ADDR")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        let allow_remote = std::env::var("RUSTRICT_ALLOW_REMOTE")
-            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        let bind_cfg = rustrict::server::ControllerBindConfig {
-            bind_addr: std::net::SocketAddr::new(bind_ip, port),
-            allow_remote,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{} Server configuration failure: {}",
+                    "[ERR]".bright_red().bold(),
+                    e
+                );
+                std::process::exit(1);
+            }
         };
         rt.block_on(async {
             if let Err(e) = rustrict::server::run_server_with_config(bind_cfg, app_state).await {
                 eprintln!("{} Server failure: {}", "[ERR]".bright_red().bold(), e);
+                std::process::exit(1);
             }
         });
         return;
@@ -517,26 +507,25 @@ fn main() {
         let event_bus = rustrict::server::EventBus::new(100);
         let hosts_state = std::sync::Arc::new(parking_lot::RwLock::new(Vec::new()));
 
-        let token = std::env::var("RUSTRICT_API_TOKEN").unwrap_or_else(|_| {
-            let mut buf = [0u8; 32];
-            getrandom::getrandom(&mut buf).expect("CSPRNG failed to generate API auth token");
-            buf.iter().map(|b| format!("{:02x}", b)).collect()
-        });
-        println!(
-            "{} API Bearer Auth Token: {}",
-            "[SERVER AUTH]".bright_cyan().bold(),
-            token.bright_yellow().bold()
-        );
-
-        let app_state = std::sync::Arc::new(rustrict::server::AppState::new(
+        let (bind_cfg, app_state) = match build_controller_runtime_state(
+            port,
             event_bus.clone(),
             hosts_state.clone(),
-            Some(token),
             Some(app.policy_engine().clone()),
-        ));
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "{} Server configuration failure: {}",
+                    "[ERR]".bright_red().bold(),
+                    e
+                );
+                std::process::exit(1);
+            }
+        };
         let _guard = rt.enter();
         app.attach_correlation_engine(app_state.correlation.clone());
-        rustrict::server::spawn_server_background(port, app_state);
+        rustrict::server::spawn_server_background_with_config(bind_cfg, app_state);
         app.attach_server_bridge(hosts_state, event_bus);
         Some(rt)
     } else {
@@ -580,4 +569,56 @@ fn main() {
 
     // 3. Start interactive REPL
     app.run_interactive();
+}
+
+fn build_controller_runtime_state(
+    port: u16,
+    event_bus: rustrict::server::EventBus,
+    hosts_state: std::sync::Arc<parking_lot::RwLock<Vec<rustrict::types::Host>>>,
+    router_engine: Option<std::sync::Arc<rustrict::gateway::admin::PolicyExecutionEngine>>,
+) -> Result<
+    (
+        rustrict::server::ControllerBindConfig,
+        std::sync::Arc<rustrict::server::AppState>,
+    ),
+    String,
+> {
+    let bind_cfg = rustrict::server::ControllerBindConfig::from_env(port)?;
+    let registry_path = rustrict::server::default_device_registry_path();
+    let registry = rustrict::server::DeviceRegistry::open_strict(registry_path)?;
+
+    let token = match std::env::var("RUSTRICT_API_TOKEN") {
+        Ok(val) if !val.trim().is_empty() => val,
+        _ => {
+            let mut buf = [0u8; 32];
+            getrandom::getrandom(&mut buf)
+                .map_err(|e| format!("CSPRNG failed to generate API auth token: {}", e))?;
+            let generated: String = buf.iter().map(|b| format!("{:02x}", b)).collect();
+            println!(
+                "{} Generated ephemeral API Bearer Auth Token (one-time display): {}",
+                "[SERVER AUTH]".bright_cyan().bold(),
+                generated.bright_yellow().bold()
+            );
+            generated
+        }
+    };
+
+    let mut app_state = rustrict::server::AppState::new_with_registry(
+        event_bus,
+        hosts_state,
+        Some(token),
+        router_engine,
+        std::sync::Arc::new(registry),
+    );
+    app_state.trusted_proxy_mode = bind_cfg.trusted_proxy_mode;
+    if let Ok(origins) = std::env::var("RUSTRICT_ALLOWED_ORIGINS") {
+        app_state.trusted_origins = origins
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+    }
+
+    rustrict::server::validate_controller_bind(&bind_cfg, &app_state)?;
+    Ok((bind_cfg, std::sync::Arc::new(app_state)))
 }

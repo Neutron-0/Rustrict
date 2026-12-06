@@ -2,8 +2,9 @@
 
 ## 1. Gateway `Inspect` Policy (Tier A, IPv4 + IPv6)
 
-- `inspect <id|ip|all>` enrolls explicitly authorized in-scope IPv4 devices (`TrafficLimiter::inspect`) and IPv6 addresses (`TrafficLimiter::inspect_v6`) into WinDivert `NETWORK_FORWARD` inspection without applying a bandwidth cap or dropping packets.
-- `uninspect <id|ip|all>` / `uninspect_v6` removes the device from the inspection filter while preserving any active `limit` or `block` rules.
+- `inspect <id|ip|all>` enrolls explicitly authorized in-scope IPv4 devices (`TrafficLimiter::inspect`) into WinDivert `NETWORK_FORWARD` inspection without applying a bandwidth cap or dropping packets.
+- `inspect6 <ipv6>` / `uninspect6 <ipv6|all>` enrolls/removes explicitly authorized IPv6 addresses (`TrafficLimiter::inspect_v6` / `uninspect_v6`) in WinDivert inspection-only mode (no IPv6 ARP/NDP spoofing or bandwidth shaping).
+- `uninspect <id|ip|all>` removes IPv4 devices from the inspection filter while preserving any active `limit` or `block` rules.
 - When no `rules`, `fault_profiles`, or `inspected_hosts`/`inspected_v6_hosts` remain, WinDivert closes (`build_target_filter_dual(&[], &[]) == "false"`).
 - Packet forwarding never blocks on protocol dissection: incoming IPv4 and IPv6 packets are handed off via non-blocking `try_enqueue` to a bounded `InspectionPipeline` (`2048`-packet `sync_channel` with `catch_unwind` panic recovery and queue-full drop counters).
 - **IPv6 Support**: Parses 40-byte IPv6 headers, walks extension headers (`0`, `43`, `44`, `51`, `60`), skips L4 parsing on non-initial/incomplete IPv6 fragments, and feeds IPv6 TCP/UDP/DNS/TLS/QUIC metadata into `CorrelationEngine`. (IPv6 bandwidth shaping/throttling remains unsupported; IPv6 packets are forwarded unchanged.)
@@ -20,11 +21,12 @@
 - **Process-to-Socket Attribution (`process_sockets.rs`)**: Windows IP Helper (`GetExtendedTcpTable` / `GetExtendedUdpTable` for both `AF_INET` and `AF_INET6`, `GetIpAddrTable`, `QueryFullProcessImageNameW`).
   - TCP connections (IPv4 & IPv6) are marked `Attributed` with verified remote endpoints.
   - UDP sockets from `GetExtendedUdpTable` expose local bindings only and are honestly marked `LocalBindingOnly` without fabricating remote addresses.
-- **Windows DNS Client ETW (`dns_etw.rs`)**: Event-specific decoder for `Microsoft-Windows-DNS-Client` (`3006`, `3008`, `3010`, `3020`) using per-instance ETW context. Reports `RequiresElevation` honestly when not elevated.
-- **Per-Device Auth & Remote Controller (`device_registry.rs`, `server/mod.rs`, `server/routes.rs`)**:
-  - Loopback bind (`127.0.0.1`) is the default; non-loopback binds require `RUSTRICT_ALLOW_REMOTE=1` (`allow_remote: true`) AND mandatory operator `auth_token` (HTTPS reverse proxy required outside loopback).
-  - Server fails closed (`401 Unauthorized`) whenever `auth_token` is absent unless `allow_insecure_dev_mode` is explicitly enabled in local dev/test code.
-  - Agent credentials are stored DPAPI-encrypted (`CryptProtectData`) with restricted NTFS ACLs (`icacls`) and transmitted via `X-Rustrict-Device-Id` + per-device Bearer token.
+- **Windows DNS Client ETW (`dns_etw.rs`)**: Version-aware event decoder for `Microsoft-Windows-DNS-Client` (`3006`, `3008`, `3010`, `3020`) using isolated per-instance ETW sessions (`RustrictAgentDnsEtw-<pid>-<seq>`). Reports `RequiresElevation` / `SessionStarted` / `ProviderEnabled` / `ActivelyReceivingEvents` / `Failed` honestly and only sets `encrypted_dns_hint` when explicit DoH/DoT evidence (`https://` or `:853`) is present.
+- **Per-Device Auth, Native TLS & WS Tickets (`device_registry.rs`, `server/mod.rs`, `server/routes.rs`, `server/ws.rs`)**:
+  - Loopback bind (`127.0.0.1`) is the default; non-loopback binds require `RUSTRICT_ALLOW_REMOTE=1`, mandatory operator `auth_token`, `!allow_insecure_dev_mode`, and native `rustls` TLS (`RUSTRICT_TLS_CERT` + `RUSTRICT_TLS_KEY`). Non-loopback binds with `RUSTRICT_TRUSTED_PROXY=1` or without TLS are rejected at startup.
+  - WebSocket streams (`/api/ws`, `/api/events`) authenticate via `POST /api/ws/ticket` (single-use, 30s TTL, SHA-256 hashed, origin-bound) followed by a first-frame `{"type":"auth","ticket":"..."}` handshake within 5 seconds; zero events are emitted before authentication.
+  - `DeviceRegistry` persists enrolled device records across restarts (`%ProgramData%\Rustrict\device_registry.json`) with native Win32 ACLs and fails closed on corrupted registry JSON.
+  - Agent credentials are stored DPAPI-encrypted (`CryptProtectData`) with native Win32 `SetNamedSecurityInfoW` ACLs (no `icacls` shell-out) and transmitted via `X-Rustrict-Device-Id` + per-device Bearer token.
 
 ## 4. Session Security Research Lab (`crates/rustrict-session-lab`)
 

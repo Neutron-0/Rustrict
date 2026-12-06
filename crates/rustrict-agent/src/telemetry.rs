@@ -274,7 +274,7 @@ impl TelemetryCollector {
         if self.config.collect_app_activity {
             if let Some(etw) = etw_monitor {
                 let (st, msg) = etw.status();
-                if st != crate::dns_etw::DnsEtwStatus::Active {
+                if !st.is_healthy() {
                     warnings.push(format!("DNS ETW ({:?}): {}", st, msg));
                 }
                 let pid_names: std::collections::HashMap<u32, String> = sockets

@@ -5,6 +5,14 @@ All notable changes to this project are documented here. Format follows
 
 ## [Unreleased]
 
+- Security: Enforced native `rustls` HTTPS/WSS transport (`RUSTRICT_TLS_CERT` / `RUSTRICT_TLS_KEY`) on all non-loopback controller binds and rejected `RUSTRICT_TRUSTED_PROXY=1` on non-loopback addresses.
+- Security: Replaced query-string WebSocket bearer auth with single-use, origin-bound, 30s-TTL tickets (`POST /api/ws/ticket`) validated via first-frame `{"type":"auth","ticket"}` before any events are streamed.
+- Security: Added persistent `DeviceRegistry` (`device_registry.json`) with atomic writes, native Win32 ACLs (`SetNamedSecurityInfoW`), fail-closed corruption handling, and bounded per-client auth rate limiting.
+- Security: Replaced `icacls` in `rustrict-agent` credential storage with native Win32 `SetNamedSecurityInfoW` ACLs applied before atomic rename, with temp-file cleanup on failure.
+- Added: `inspect6 <ipv6>` and `uninspect6 <ipv6|all>` CLI commands for WinDivert IPv6 inspection-only capture.
+- Fixed: Isolated `DnsEtwMonitor` sessions per instance (`RustrictAgentDnsEtw-<pid>-<seq>`), added version-checked ETW decoding and drop/error counters, and stopped labeling ordinary DNS Client ETW lookups as encrypted DNS.
+- Fixed: Corrected `TcpHandshakeReassembler` overlap validation and `total_bytes` accounting across retransmissions and early out-of-order segments.
+
 - Added: Hardware Layer-2 Blackholing (`BLACKHOLE_MAC` `02:bf:00:00:00:01`) for blocked devices, dropping traffic at switch/AP level and eliminating adapter airtime saturation and local host bandwidth drop.
 - Added: Asynchronous background worker queue for WinDivert latency and jitter simulation, preventing packet processing loop stalls.
 - Added: Scope persistence across CLI restarts saved to `%ProgramData%\Rustrict\rustrict_state.json`.

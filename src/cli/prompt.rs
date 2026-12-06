@@ -590,6 +590,14 @@ impl RustrictCli {
         Self::new_for_testing_with_mock(false)
     }
 
+    pub fn inspected_v6_ips(&self) -> Vec<std::net::Ipv6Addr> {
+        self.limiter.inspected_v6_ips()
+    }
+
+    pub fn set_limiter_dry_run_for_testing(&self, dry: bool) {
+        self.limiter.set_dry_run_for_testing(dry);
+    }
+
     pub fn new_for_testing_with_mock(allow_mock: bool) -> Self {
         let iface = NetworkInterface {
             name: "test_iface".into(),
@@ -836,7 +844,7 @@ impl RustrictCli {
             "free" | "unblock" | "unlimit" | "release" => Err("Command 'free/unblock' is blocked in router-lab mode: local target modification is prohibited.".to_string()),
             "block" => Err("Command 'block' is blocked in router-lab mode: local network enforcement is disabled.".to_string()),
             "limit" => Err("Command 'limit' is blocked in router-lab mode: local traffic limiting is disabled.".to_string()),
-            "inspect" | "uninspect" => Err("Command 'inspect/uninspect' is blocked in router-lab mode: local gateway inspection is disabled.".to_string()),
+            "inspect" | "uninspect" | "inspect6" | "uninspect6" => Err("Command 'inspect/uninspect' is blocked in router-lab mode: local gateway inspection is disabled.".to_string()),
             "simulate" => Err("Command 'simulate' is blocked in router-lab mode: network simulation is disabled.".to_string()),
             "export" => Err("Top-level 'export' is disabled in router-lab mode. Use 'router export-evidence' for read-only router evidence export.".to_string()),
             other => Err(format!(
@@ -872,6 +880,8 @@ impl RustrictCli {
             "limit" => self.handle_limit(&args[1..]),
             "inspect" => self.handle_inspect(&args[1..]),
             "uninspect" => self.handle_uninspect(&args[1..]),
+            "inspect6" => self.handle_inspect6(&args[1..]),
+            "uninspect6" => self.handle_uninspect6(&args[1..]),
             "block" => self.handle_block(&args[1..]),
             "free" | "unblock" | "unlimit" | "release" => self.handle_free(&args[1..]),
             "status" => self.handle_status(),
@@ -1918,6 +1928,129 @@ impl RustrictCli {
             }
         }
         self.spoofer.remove_targets(&removed_spoof_ips);
+    }
+
+    /// Enrolls an explicitly authorized IPv6 address in WinDivert gateway inspection-only mode.
+    /// Does not perform IPv6 NDP/ARP spoofing or bandwidth shaping.
+    pub fn handle_inspect6(&mut self, args: &[&str]) {
+        if self.is_router_lab {
+            println!(
+                "{} Local gateway inspection is disabled in router-lab mode.",
+                "[ERR]".red().bold()
+            );
+            return;
+        }
+        if args.is_empty() {
+            println!("Usage: inspect6 <ipv6> [ipv6...]");
+            return;
+        }
+
+        let tokens: Vec<&str> = args
+            .iter()
+            .flat_map(|a| a.split(','))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .collect();
+        if tokens.is_empty() {
+            println!("Usage: inspect6 <ipv6> [ipv6...]");
+            return;
+        }
+
+        let mut parsed_ips = Vec::new();
+        for tok in tokens {
+            let ip: std::net::Ipv6Addr = match tok.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    println!("{} Invalid IPv6 address: {}", "[ERR]".red().bold(), tok);
+                    return;
+                }
+            };
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+                println!(
+                    "{} Target IPv6 {} rejected: unspecified, loopback, and multicast addresses are excluded.",
+                    "[ERR]".red().bold(),
+                    ip
+                );
+                return;
+            }
+            if ip.to_ipv4_mapped().is_some() {
+                println!(
+                    "{} Target {} is IPv4-mapped; use 'inspect <ipv4>' instead.",
+                    "[ERR]".red().bold(),
+                    ip
+                );
+                return;
+            }
+            parsed_ips.push(ip);
+        }
+
+        for ip in parsed_ips {
+            match self.limiter.inspect_v6(ip) {
+                Ok(()) => {
+                    println!(
+                        "{} Enrolled IPv6 {} in gateway inspection-only mode (WinDivert packet capture only; no IPv6 spoofing or bandwidth shaping).",
+                        "OK".green().bold(),
+                        ip
+                    );
+                }
+                Err(e) => {
+                    println!("{} inspect6 failed on {}: {}", "[ERR]".red().bold(), ip, e);
+                }
+            }
+        }
+    }
+
+    /// Removes IPv6 addresses from WinDivert gateway inspection-only mode.
+    pub fn handle_uninspect6(&mut self, args: &[&str]) {
+        if self.is_router_lab {
+            println!(
+                "{} Local gateway inspection is disabled in router-lab mode.",
+                "[ERR]".red().bold()
+            );
+            return;
+        }
+        if args.is_empty() {
+            println!("Usage: uninspect6 <ipv6|all>");
+            return;
+        }
+
+        let tokens: Vec<&str> = args
+            .iter()
+            .flat_map(|a| a.split(','))
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .collect();
+        if tokens.is_empty() {
+            println!("Usage: uninspect6 <ipv6|all>");
+            return;
+        }
+
+        if tokens.iter().any(|t| t.eq_ignore_ascii_case("all")) {
+            let current = self.limiter.inspected_v6_ips();
+            for ip in &current {
+                self.limiter.uninspect_v6(ip);
+                println!("{} Stopped inspecting IPv6 {}", "OK".green().bold(), ip);
+            }
+            if current.is_empty() {
+                println!(
+                    "{} No IPv6 addresses were enrolled in inspection.",
+                    "[INFO]".cyan().bold()
+                );
+            }
+            return;
+        }
+
+        for tok in tokens {
+            let ip: std::net::Ipv6Addr = match tok.parse() {
+                Ok(ip) => ip,
+                Err(_) => {
+                    println!("{} Invalid IPv6 address: {}", "[ERR]".red().bold(), tok);
+                    return;
+                }
+            };
+            self.limiter.uninspect_v6(&ip);
+            println!("{} Stopped inspecting IPv6 {}", "OK".green().bold(), ip);
+        }
     }
 
     pub fn handle_add(&mut self, args: &[&str]) {
@@ -3037,6 +3170,10 @@ impl RustrictCli {
             println!("  simulate <id|ip|all> [drop %] [delay ms] [...]  Simulates network resilience and fault injection");
             println!("  limit <id|ip|all> <rate> [...]                  Limits bandwidth (e.g. limit 1 200kbit, limit all 1mbit)");
         }
+        println!("  inspect <id|ip|all>                             Enrolls managed IPv4 devices in gateway packet inspection");
+        println!("  uninspect <id|ip|all>                           Removes managed IPv4 devices from gateway inspection");
+        println!("  inspect6 <ipv6>                                 Enrolls an IPv6 address in inspection-only WinDivert capture");
+        println!("  uninspect6 <ipv6|all>                           Removes an IPv6 address from gateway inspection");
         println!("  block <id|ip|all> [...]                         Blocks host internet access [Persists across restarts]");
         println!("  free / unblock <id|ip|all>                      Removes limits and unblocks host [Clears persistent rule]");
         println!("  state [status|clear]                            Inspects or clears persistent blocked records and saved state");

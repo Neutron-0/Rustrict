@@ -1,0 +1,461 @@
+use axum::http::HeaderMap;
+use rustls_pki_types::{pem::PemObject, CertificateDer, ServerName};
+use rustrict::cli::RustrictCli;
+use rustrict::server::{
+    create_app, load_tls_acceptor, run_server_with_config, validate_controller_bind, AppState,
+    ControllerBindConfig, ControllerTlsConfig, DeviceRegistry, EngineEvent, EventBus,
+};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const TEST_CERT_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBvTCCAWOgAwIBAgIUOp+Sh3/BzaRnRVE0KQCtf0Cr9vkwCgYIKoZIzj0EAwIw
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwNjA4NDIwNFoXDTM2MTIwMzA4
+NDIwNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D
+AQcDQgAER4ZxZJybFx4dUZPUWqKxIsnies8KAvxxc3oTMGeEbv9RY0w4inor44ym
+dfFq8KOLnKk38P5dwl1c7NkF5qNg7qOBkjCBjzAdBgNVHQ4EFgQUbaKdlLCoQZAE
+5n+iDO/0N3FmGHgwHwYDVR0jBBgwFoAUbaKdlLCoQZAE5n+iDO/0N3FmGHgwDAYD
+VR0TAQH/BAIwADAOBgNVHQ8BAf8EBAMCB4AwEwYDVR0lBAwwCgYIKwYBBQUHAwEw
+GgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAABMAoGCCqGSM49BAMCA0gAMEUCIATL
+udW43i/gFIUP0d6JY7/2+XDcB90KgrsIoqBcbPoZAiEAh7wZdazL6OZouKT6upDf
+RDvSkH0qGD/XmfA5pFwxzQA=
+-----END CERTIFICATE-----";
+
+const TEST_KEY_PEM: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgZ0slJLPk1ThokV+/
+JYynU0/nGx85EiHVPI/EgAG85tShRANCAARHhnFknJsXHh1Rk9RaorEiyeJ6zwoC
+/HFzehMwZ4Ru/1FjTDiKeivjjKZ18Wrwo4ucqTfw/l3CXVzs2QXmo2Du
+-----END PRIVATE KEY-----";
+
+fn write_temp_tls_files(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let dir =
+        std::env::temp_dir().join(format!("rustrict-tls-test-{}-{}", tag, std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, TEST_CERT_PEM).unwrap();
+    std::fs::write(&key_path, TEST_KEY_PEM).unwrap();
+    (dir, cert_path, key_path)
+}
+
+fn build_tls_connector() -> tokio_rustls::TlsConnector {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut roots = rustls::RootCertStore::empty();
+    let cert = CertificateDer::from_pem_slice(TEST_CERT_PEM.as_bytes()).unwrap();
+    roots.add(cert).unwrap();
+    let cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(cfg))
+}
+
+/// Minimal RFC 6455 masked client text frame encoder.
+fn encode_ws_text_frame(payload: &str) -> Vec<u8> {
+    let bytes = payload.as_bytes();
+    let mut frame = Vec::with_capacity(6 + bytes.len());
+    frame.push(0x81); // FIN + text
+    assert!(bytes.len() < 126);
+    frame.push(0x80 | (bytes.len() as u8)); // MASK=1
+    let mask = [0x12u8, 0x34, 0x56, 0x78];
+    frame.extend_from_slice(&mask);
+    for (i, &b) in bytes.iter().enumerate() {
+        frame.push(b ^ mask[i % 4]);
+    }
+    frame
+}
+
+/// Reads a single unmasked server WebSocket frame (opcode, payload).
+async fn read_ws_frame<S: AsyncReadExt + Unpin>(stream: &mut S) -> Option<(u8, Vec<u8>)> {
+    let mut hdr = [0u8; 2];
+    if stream.read_exact(&mut hdr).await.is_err() {
+        return None;
+    }
+    let opcode = hdr[0] & 0x0f;
+    let masked = (hdr[1] & 0x80) != 0;
+    let mut len = (hdr[1] & 0x7f) as usize;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u16::from_be_bytes(ext) as usize;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        stream.read_exact(&mut ext).await.ok()?;
+        len = u64::from_be_bytes(ext) as usize;
+    }
+    let mut mask = [0u8; 4];
+    if masked {
+        stream.read_exact(&mut mask).await.ok()?;
+    }
+    let mut payload = vec![0u8; len];
+    stream.read_exact(&mut payload).await.ok()?;
+    if masked {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= mask[i % 4];
+        }
+    }
+    Some((opcode, payload))
+}
+
+#[test]
+fn remote_plaintext_and_invalid_tls_are_rejected_and_valid_tls_loads() {
+    let bus = EventBus::new(16);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let mut state = AppState::new(bus, hosts, Some("admin-secret".into()), None);
+
+    let (dir, cert_path, key_path) = write_temp_tls_files("validate");
+    let valid_tls = ControllerTlsConfig {
+        cert_pem_path: cert_path.clone(),
+        key_pem_path: key_path.clone(),
+    };
+
+    // 1. Non-loopback without TLS must fail closed.
+    let remote_no_tls = ControllerBindConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8443),
+        allow_remote: true,
+        tls: None,
+        trusted_proxy_mode: false,
+    };
+    assert!(validate_controller_bind(&remote_no_tls, &state).is_err());
+
+    // 2. Non-loopback with trusted_proxy_mode must fail closed.
+    let remote_proxy = ControllerBindConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8443),
+        allow_remote: true,
+        tls: Some(valid_tls.clone()),
+        trusted_proxy_mode: true,
+    };
+    assert!(validate_controller_bind(&remote_proxy, &state).is_err());
+
+    // 3. Non-loopback with allow_insecure_dev_mode must fail closed.
+    state.allow_insecure_dev_mode = true;
+    let remote_with_tls = ControllerBindConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 8443),
+        allow_remote: true,
+        tls: Some(valid_tls.clone()),
+        trusted_proxy_mode: false,
+    };
+    assert!(validate_controller_bind(&remote_with_tls, &state).is_err());
+
+    // 4. Valid non-loopback with TLS + token + !allow_insecure_dev_mode passes validation.
+    state.allow_insecure_dev_mode = false;
+    assert!(validate_controller_bind(&remote_with_tls, &state).is_ok());
+    assert!(load_tls_acceptor(&valid_tls).is_ok());
+
+    // 5. Invalid PEM files fail closed.
+    let bad_cert = dir.join("bad_cert.pem");
+    std::fs::write(&bad_cert, "NOT A PEM").unwrap();
+    let bad_tls = ControllerTlsConfig {
+        cert_pem_path: bad_cert,
+        key_pem_path: key_path,
+    };
+    assert!(load_tls_acceptor(&bad_tls).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn https_tls_and_wss_first_frame_ticket_auth_end_to_end() {
+    let (dir, cert_path, key_path) = write_temp_tls_files("e2e-wss");
+    let bus = EventBus::new(32);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState::new(
+        bus.clone(),
+        hosts,
+        Some("super-secret-admin-token".into()),
+        None,
+    ));
+
+    // Bind ephemeral port first, then release and pass to run_server_with_config.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let cfg = ControllerBindConfig {
+        bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port),
+        allow_remote: false,
+        tls: Some(ControllerTlsConfig {
+            cert_pem_path: cert_path,
+            key_pem_path: key_path,
+        }),
+        trusted_proxy_mode: false,
+    };
+
+    let srv_state = Arc::clone(&state);
+    let srv_handle = tokio::spawn(async move {
+        let _ = run_server_with_config(cfg, srv_state).await;
+    });
+
+    // Wait briefly for listener to bind.
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+
+    let connector = build_tls_connector();
+    let server_name = ServerName::try_from("localhost").unwrap();
+
+    // 1. HTTPS POST /api/ws/ticket with Bearer auth + Origin
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("TLS port should accept TCP");
+    let mut tls = connector
+        .connect(server_name.clone(), tcp)
+        .await
+        .expect("TLS handshake should succeed");
+    let req = format!(
+        "POST /api/ws/ticket HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer super-secret-admin-token\r\nOrigin: http://localhost:3000\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        port
+    );
+    tls.write_all(req.as_bytes()).await.unwrap();
+    let mut resp = String::new();
+    tls.read_to_string(&mut resp).await.unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "resp: {}", resp);
+    let body = resp.split("\r\n\r\n").nth(1).unwrap();
+    let json: serde_json::Value = serde_json::from_str(body).unwrap();
+    let ticket = json["ticket"].as_str().unwrap().to_string();
+    assert!(!ticket.is_empty());
+
+    // 2. WSS upgrade with matching Origin, NO query-string token, authenticate via first frame
+    let tcp_ws = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut wss = connector
+        .connect(server_name.clone(), tcp_ws)
+        .await
+        .unwrap();
+    let upgrade_req = format!(
+        "GET /api/ws HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: http://localhost:3000\r\n\r\n",
+        port
+    );
+    wss.write_all(upgrade_req.as_bytes()).await.unwrap();
+    wss.flush().await.unwrap();
+    let mut hdr_buf = vec![0u8; 2048];
+    let n = wss.read(&mut hdr_buf).await.unwrap();
+    let hdr_str = String::from_utf8_lossy(&hdr_buf[..n]);
+    assert!(hdr_str.contains("101 Switching Protocols"), "{}", hdr_str);
+
+    // Publish an event BEFORE auth frame is sent -> unauthenticated client MUST NOT receive it.
+    let _ = bus.publish(EngineEvent::SystemAlert {
+        severity: "info".into(),
+        title: "pre-auth-test".into(),
+        details: "pre-auth-secret".into(),
+    });
+    let pre_auth = tokio::time::timeout(
+        std::time::Duration::from_millis(80),
+        read_ws_frame(&mut wss),
+    )
+    .await;
+    assert!(pre_auth.is_err(), "no events may be sent before auth");
+
+    // Send first-frame auth ticket
+    let auth_frame = encode_ws_text_frame(&format!(r#"{{"type":"auth","ticket":"{}"}}"#, ticket));
+    wss.write_all(&auth_frame).await.unwrap();
+    wss.flush().await.unwrap();
+
+    // Give handle_socket a moment to authenticate and subscribe, then publish a post-auth event
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let _ = bus.publish(EngineEvent::SystemAlert {
+        severity: "info".into(),
+        title: "post-auth-ok".into(),
+        details: "authenticated".into(),
+    });
+
+    // Authenticated client receives the post-auth event
+    let (op, payload) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), read_ws_frame(&mut wss))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(op, 0x1);
+    let ev: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(ev["type"], "SystemAlert");
+    assert_eq!(ev["payload"]["title"], "post-auth-ok");
+
+    // 3. Replaying the same single-use ticket MUST fail with close code 4001 and zero events!
+    let tcp_replay = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let mut wss_replay = connector.connect(server_name, tcp_replay).await.unwrap();
+    wss_replay.write_all(upgrade_req.as_bytes()).await.unwrap();
+    wss_replay.flush().await.unwrap();
+    let mut rbuf = vec![0u8; 2048];
+    let _ = wss_replay.read(&mut rbuf).await.unwrap();
+    wss_replay.write_all(&auth_frame).await.unwrap();
+    wss_replay.flush().await.unwrap();
+    let (close_op, close_payload) = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        read_ws_frame(&mut wss_replay),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(close_op, 0x8);
+    assert_eq!(
+        u16::from_be_bytes([close_payload[0], close_payload[1]]),
+        4001
+    );
+
+    srv_handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ws_ticket_origin_binding_and_expiry_and_rate_limiting() {
+    let bus = EventBus::new(16);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = AppState::new(bus, hosts, Some("admin".into()), None);
+
+    // Ticket bound to http://localhost:3000 cannot be consumed from evil origin or without origin
+    let (t, _) = state
+        .ws_tickets
+        .issue(Some("http://localhost:3000"))
+        .unwrap();
+    assert!(!state.ws_tickets.consume(&t, Some("https://evil.example")));
+    // Note: consume() is single-use and removes the entry on lookup, preventing brute-force!
+    assert!(!state.ws_tickets.consume(&t, Some("http://localhost:3000")));
+
+    // Expired ticket cannot be consumed
+    let (t2, _) = state
+        .ws_tickets
+        .issue(Some("http://localhost:3000"))
+        .unwrap();
+    state.ws_tickets.expire_all_for_test();
+    assert!(!state.ws_tickets.consume(&t2, Some("http://localhost:3000")));
+
+    // Per-client rate limiting isolates clients and ignores X-Forwarded-For unless trusted_proxy_mode
+    let mut h_a = HeaderMap::new();
+    h_a.insert("x-forwarded-for", "203.0.113.10".parse().unwrap());
+    let ip_a: IpAddr = "10.0.0.1".parse().unwrap();
+    let ip_b: IpAddr = "10.0.0.2".parse().unwrap();
+    for _ in 0..120 {
+        assert!(state.check_auth_rate_limit(&h_a, Some(ip_a)).is_ok());
+    }
+    assert!(state.check_auth_rate_limit(&h_a, Some(ip_a)).is_err());
+    // Client B is unaffected
+    assert!(state.check_auth_rate_limit(&h_a, Some(ip_b)).is_ok());
+}
+
+#[test]
+fn device_registry_persists_across_restarts_and_fails_closed_on_corruption() {
+    let dir = std::env::temp_dir().join(format!("rustrict-devreg-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("device_registry.json");
+
+    {
+        let reg = DeviceRegistry::open_strict(path.clone()).unwrap();
+        let (_view, tok) = reg
+            .enroll("win-host-1".to_string(), "Lab Desktop".to_string())
+            .unwrap();
+        assert!(reg.authenticate("win-host-1", &tok));
+    }
+
+    // Re-open after simulated restart
+    {
+        let reg2 = DeviceRegistry::open_strict(path.clone()).unwrap();
+        assert_eq!(reg2.list().len(), 1);
+    }
+
+    // Corrupt primary JSON -> open_strict MUST fail closed rather than silently resetting
+    std::fs::write(&path, "{not valid json").unwrap();
+    assert!(DeviceRegistry::open_strict(path.clone()).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn device_token_cannot_access_admin_endpoints_or_other_device_ids() {
+    let bus = EventBus::new(16);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let state = Arc::new(AppState::new(bus, hosts, Some("admin-token".into()), None));
+    let (_view, dev_token) = state
+        .device_registry
+        .enroll("dev-1".to_string(), "Device 1".to_string())
+        .unwrap();
+
+    let app = create_app(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", addr);
+
+    // Device token rejected on admin routes
+    let r1 = client
+        .get(format!("{}/api/hosts", base))
+        .bearer_auth(&dev_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let r2 = client
+        .post(format!("{}/api/ws/ticket", base))
+        .bearer_auth(&dev_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Device token rejected when impersonating another device_id
+    let r3 = client
+        .post(format!("{}/api/agent/telemetry", base))
+        .bearer_auth(&dev_token)
+        .header("x-rustrict-device-id", "dev-2")
+        .json(&serde_json::json!({
+            "device_id": "dev-2",
+            "hostname": "spoofed",
+            "os_version": "Windows",
+            "cpu_usage_pct": 5.0,
+            "memory_used_bytes": 1024,
+            "memory_total_bytes": 2048,
+            "uptime_secs": 10
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Device token succeeds for its own device_id
+    let r4 = client
+        .post(format!("{}/api/agent/telemetry", base))
+        .bearer_auth(&dev_token)
+        .header("x-rustrict-device-id", "dev-1")
+        .json(&serde_json::json!({
+            "device_id": "dev-1",
+            "hostname": "dev-1-box",
+            "os_version": "Windows",
+            "cpu_usage_pct": 5.0,
+            "memory_used_bytes": 1024,
+            "memory_total_bytes": 2048,
+            "uptime_secs": 10
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r4.status(), reqwest::StatusCode::OK);
+}
+
+#[test]
+fn cli_inspect6_and_uninspect6_update_dry_run_filter_and_reject_invalid() {
+    let mut cli = RustrictCli::new_for_testing();
+    cli.set_limiter_dry_run_for_testing(true);
+
+    // Reject loopback, unspecified, multicast, IPv4-mapped
+    cli.dispatch_command("inspect6 ::1");
+    cli.dispatch_command("inspect6 ::");
+    cli.dispatch_command("inspect6 ff02::1");
+    cli.dispatch_command("inspect6 ::ffff:192.168.1.50");
+    assert!(cli.inspected_v6_ips().is_empty());
+
+    // Valid IPv6 enrolls and updates filter
+    let target_v6: Ipv6Addr = "fd00::50".parse().unwrap();
+    cli.dispatch_command("inspect6 fd00::50");
+    assert_eq!(cli.inspected_v6_ips(), vec![target_v6]);
+
+    // uninspect6 removes it
+    cli.dispatch_command("uninspect6 fd00::50");
+    assert!(cli.inspected_v6_ips().is_empty());
+}

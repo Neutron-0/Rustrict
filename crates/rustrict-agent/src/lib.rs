@@ -3,7 +3,7 @@ pub mod enrollment;
 pub mod process_sockets;
 pub mod telemetry;
 
-pub use dns_etw::{DnsEtwMonitor, DnsEtwObservation, DnsEtwStatus};
+pub use dns_etw::{DnsEtwMetrics, DnsEtwMonitor, DnsEtwObservation, DnsEtwStatus};
 pub use enrollment::{
     default_credentials_path, load_credentials, save_credentials, DeviceCredentials,
 };

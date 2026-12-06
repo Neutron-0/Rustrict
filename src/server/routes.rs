@@ -61,7 +61,104 @@ pub struct AppState {
     pub allow_insecure_dev_mode: bool,
     /// Optional additional trusted CORS origins (loopback origins are always permitted).
     pub trusted_origins: Vec<String>,
-    auth_rate_window: Arc<parking_lot::Mutex<(std::time::Instant, u32)>>,
+    /// True only when explicitly running behind a trusted reverse proxy that sets X-Forwarded-For.
+    pub trusted_proxy_mode: bool,
+    /// Single-use, short-lived, origin-bound WebSocket authentication tickets.
+    pub ws_tickets: WsTicketStore,
+    auth_rate_windows:
+        Arc<parking_lot::Mutex<std::collections::HashMap<String, (std::time::Instant, u32)>>>,
+}
+
+const MAX_WS_TICKETS: usize = 1024;
+const WS_TICKET_TTL_SECS: u64 = 30;
+const MAX_RATE_LIMIT_CLIENTS: usize = 1024;
+const AUTH_RATE_LIMIT_PER_MIN: u32 = 120;
+
+#[derive(Clone)]
+struct WsTicketEntry {
+    expires_at: std::time::Instant,
+    origin: Option<String>,
+}
+
+/// Thread-safe, bounded store for single-use WebSocket authentication tickets.
+/// Tickets are stored as SHA-256 hashes, bound to the issuing Origin, and expire after 30s.
+#[derive(Clone, Default)]
+pub struct WsTicketStore {
+    tickets: Arc<parking_lot::Mutex<std::collections::HashMap<String, WsTicketEntry>>>,
+}
+
+impl WsTicketStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn hash_ticket(ticket: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(ticket.as_bytes());
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{:02x}", b);
+        }
+        hex
+    }
+
+    pub fn issue(&self, origin: Option<&str>) -> Result<(String, u64), StatusCode> {
+        let mut raw = [0u8; 32];
+        getrandom::getrandom(&mut raw).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut ticket = String::with_capacity(raw.len() * 2);
+        for b in raw {
+            use std::fmt::Write as _;
+            let _ = write!(ticket, "{:02x}", b);
+        }
+        let hash = Self::hash_ticket(&ticket);
+        let now = std::time::Instant::now();
+
+        let mut guard = self.tickets.lock();
+        guard.retain(|_, entry| entry.expires_at > now);
+        if guard.len() >= MAX_WS_TICKETS {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        guard.insert(
+            hash,
+            WsTicketEntry {
+                expires_at: now + std::time::Duration::from_secs(WS_TICKET_TTL_SECS),
+                origin: origin.map(|s| s.to_string()),
+            },
+        );
+        Ok((ticket, WS_TICKET_TTL_SECS))
+    }
+
+    pub fn consume(&self, ticket: &str, request_origin: Option<&str>) -> bool {
+        if ticket.trim().is_empty() {
+            return false;
+        }
+        let hash = Self::hash_ticket(ticket);
+        let now = std::time::Instant::now();
+        let mut guard = self.tickets.lock();
+        guard.retain(|_, entry| entry.expires_at > now);
+        let Some(entry) = guard.remove(&hash) else {
+            return false;
+        };
+        if entry.expires_at <= now {
+            return false;
+        }
+        match entry.origin.as_deref() {
+            Some(expected_origin) => request_origin == Some(expected_origin),
+            None => request_origin.is_none(),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn expire_all_for_test(&self) {
+        let mut guard = self.tickets.lock();
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        for entry in guard.values_mut() {
+            entry.expires_at = past;
+        }
+    }
 }
 
 impl AppState {
@@ -70,6 +167,22 @@ impl AppState {
         hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
         auth_token: Option<String>,
         router_engine: Option<Arc<PolicyExecutionEngine>>,
+    ) -> Self {
+        Self::new_with_registry(
+            event_bus,
+            hosts,
+            auth_token,
+            router_engine,
+            Arc::new(DeviceRegistry::default()),
+        )
+    }
+
+    pub fn new_with_registry(
+        event_bus: EventBus,
+        hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
+        auth_token: Option<String>,
+        router_engine: Option<Arc<PolicyExecutionEngine>>,
+        device_registry: Arc<DeviceRegistry>,
     ) -> Self {
         let correlation = Arc::new(CorrelationEngine::new(
             Default::default(),
@@ -80,24 +193,52 @@ impl AppState {
             hosts,
             auth_token,
             router_engine,
-            device_registry: Arc::new(DeviceRegistry::default()),
+            device_registry,
             correlation,
             lab_manager: Arc::new(LabManager::new()),
             allow_insecure_dev_mode: false,
             trusted_origins: Vec::new(),
-            auth_rate_window: Arc::new(parking_lot::Mutex::new((std::time::Instant::now(), 0))),
+            trusted_proxy_mode: false,
+            ws_tickets: WsTicketStore::new(),
+            auth_rate_windows: Arc::new(parking_lot::Mutex::new(std::collections::HashMap::new())),
         }
     }
 
-    pub fn check_auth_rate_limit(&self) -> Result<(), StatusCode> {
-        let mut guard = self.auth_rate_window.lock();
+    pub fn check_auth_rate_limit(
+        &self,
+        headers: &axum::http::HeaderMap,
+        peer_ip: Option<std::net::IpAddr>,
+    ) -> Result<(), StatusCode> {
+        let client_key = if self.trusted_proxy_mode {
+            headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty() && s.len() <= 64)
+                .map(|s| s.to_string())
+        } else {
+            None
+        }
+        .or_else(|| peer_ip.map(|ip| ip.to_string()))
+        .unwrap_or_else(|| "direct-local".to_string());
+
+        let mut guard = self.auth_rate_windows.lock();
         let now = std::time::Instant::now();
-        if now.duration_since(guard.0) >= std::time::Duration::from_secs(60) {
-            *guard = (now, 1);
+        let window = std::time::Duration::from_secs(60);
+        if guard.len() >= MAX_RATE_LIMIT_CLIENTS && !guard.contains_key(&client_key) {
+            guard.retain(|_, (started, _)| now.duration_since(*started) < window);
+            if guard.len() >= MAX_RATE_LIMIT_CLIENTS {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+        }
+        let entry = guard.entry(client_key).or_insert((now, 0));
+        if now.duration_since(entry.0) >= window {
+            *entry = (now, 1);
             return Ok(());
         }
-        guard.1 = guard.1.saturating_add(1);
-        if guard.1 > 120 {
+        entry.1 = entry.1.saturating_add(1);
+        if entry.1 > AUTH_RATE_LIMIT_PER_MIN {
             Err(StatusCode::TOO_MANY_REQUESTS)
         } else {
             Ok(())
@@ -188,10 +329,17 @@ pub async fn get_status(
 
 /// Rejects cross-origin mutations. CORS only stops a page reading the response;
 /// it does not stop a simple cross-origin POST from reaching the handler.
-fn verify_mutation_origin(headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
+pub fn is_origin_allowed(state: &AppState, origin_str: &str) -> bool {
+    is_valid_local_origin(origin_str) || state.trusted_origins.iter().any(|t| t == origin_str)
+}
+
+fn verify_mutation_origin(
+    state: &AppState,
+    headers: &axum::http::HeaderMap,
+) -> Result<(), StatusCode> {
     if let Some(origin) = headers.get(axum::http::header::ORIGIN) {
         let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
-        if !is_valid_local_origin(origin) {
+        if !is_origin_allowed(state, origin) {
             return Err(StatusCode::FORBIDDEN);
         }
     }
@@ -199,6 +347,7 @@ fn verify_mutation_origin(headers: &axum::http::HeaderMap) -> Result<(), StatusC
 }
 
 fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Result<(), StatusCode> {
+    state.check_auth_rate_limit(headers, None)?;
     if let Some(ref expected) = state.auth_token {
         let auth = headers
             .get(axum::http::header::AUTHORIZATION)
@@ -213,6 +362,22 @@ fn verify_bearer_auth(state: &AppState, headers: &axum::http::HeaderMap) -> Resu
         // Fail closed when no auth_token is configured and insecure dev mode is not opted in.
         Err(StatusCode::UNAUTHORIZED)
     }
+}
+
+pub async fn post_ws_ticket(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    verify_bearer_auth(&state, &headers)?;
+    verify_mutation_origin(&state, &headers)?;
+    let origin = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok());
+    let (ticket, expires_in_secs) = state.ws_tickets.issue(origin)?;
+    Ok(Json(serde_json::json!({
+        "ticket": ticket,
+        "expires_in_secs": expires_in_secs,
+    })))
 }
 
 pub async fn get_hosts(
@@ -256,8 +421,8 @@ pub async fn post_agent_telemetry(
     headers: axum::http::HeaderMap,
     Json(payload): Json<AgentTelemetryPayload>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    state.check_auth_rate_limit()?;
-    verify_mutation_origin(&headers)?;
+    state.check_auth_rate_limit(&headers, None)?;
+    verify_mutation_origin(&state, &headers)?;
     if payload.device_id.is_empty()
         || payload.device_id.len() > 128
         || payload.hostname.len() > 128
@@ -351,9 +516,9 @@ pub async fn post_enroll_device(
     headers: axum::http::HeaderMap,
     Json(req): Json<EnrollDeviceRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    state.check_auth_rate_limit()?;
+    state.check_auth_rate_limit(&headers, None)?;
     verify_bearer_auth(&state, &headers)?;
-    verify_mutation_origin(&headers)?;
+    verify_mutation_origin(&state, &headers)?;
     match state
         .device_registry
         .enroll(req.device_id, req.display_name)
@@ -375,9 +540,9 @@ pub async fn post_rotate_device(
     headers: axum::http::HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    state.check_auth_rate_limit()?;
+    state.check_auth_rate_limit(&headers, None)?;
     verify_bearer_auth(&state, &headers)?;
-    verify_mutation_origin(&headers)?;
+    verify_mutation_origin(&state, &headers)?;
     match state.device_registry.rotate(&id) {
         Ok((device, token)) => Ok(Json(serde_json::json!({
             "ok": true,
@@ -397,7 +562,7 @@ pub async fn post_revoke_device(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_bearer_auth(&state, &headers)?;
-    verify_mutation_origin(&headers)?;
+    verify_mutation_origin(&state, &headers)?;
     match state.device_registry.revoke(&id) {
         Ok(device) => Ok(Json(serde_json::json!({
             "ok": true,
@@ -416,7 +581,7 @@ pub async fn delete_device(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_bearer_auth(&state, &headers)?;
-    verify_mutation_origin(&headers)?;
+    verify_mutation_origin(&state, &headers)?;
     match state.device_registry.remove(&id) {
         Ok(()) => Ok(Json(serde_json::json!({ "ok": true }))),
         Err(err) => Ok(Json(serde_json::json!({ "ok": false, "error": err }))),
@@ -456,7 +621,7 @@ pub async fn post_lab_run(
     Json(req): Json<LabRunRequest>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_bearer_auth(&state, &headers)?;
-    verify_mutation_origin(&headers)?;
+    verify_mutation_origin(&state, &headers)?;
     match run_lab_simulation(req.profile).await {
         Ok(report) => {
             let now_ms = std::time::SystemTime::now()
@@ -506,7 +671,7 @@ pub async fn post_lab_stop(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_bearer_auth(&state, &headers)?;
-    verify_mutation_origin(&headers)?;
+    verify_mutation_origin(&state, &headers)?;
     state.lab_manager.stop();
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -589,7 +754,7 @@ pub async fn post_router_snapshot(
     headers: axum::http::HeaderMap,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     verify_bearer_auth(&state, &headers)?;
-    verify_mutation_origin(&headers)?;
+    verify_mutation_origin(&state, &headers)?;
     if let Some(ref engine) = state.router_engine {
         let report = engine.run_diagnostics();
         Ok(Json(serde_json::json!({
@@ -629,6 +794,7 @@ pub fn create_app(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/api/status", get(get_status))
         .route("/api/hosts", get(get_hosts))
+        .route("/api/ws/ticket", post(post_ws_ticket))
         .route("/api/ws", get(ws_handler))
         .route("/api/events", get(ws_handler))
         .route("/api/agent/telemetry", post(post_agent_telemetry))
