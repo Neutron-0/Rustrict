@@ -25,7 +25,7 @@
 - **Per-Device Auth, Native TLS & WS Tickets (`device_registry.rs`, `server/mod.rs`, `server/routes.rs`, `server/ws.rs`)**:
   - Loopback bind (`127.0.0.1`) is the default; non-loopback binds require `RUSTRICT_ALLOW_REMOTE=1`, mandatory operator `auth_token`, `!allow_insecure_dev_mode`, and native `rustls` TLS (`RUSTRICT_TLS_CERT` + `RUSTRICT_TLS_KEY`). Non-loopback binds with `RUSTRICT_TRUSTED_PROXY=1` or without TLS are rejected at startup.
   - WebSocket streams (`/api/ws`, `/api/events`) authenticate via `POST /api/ws/ticket` (single-use, 30s TTL, SHA-256 hashed, origin-bound) followed by a first-frame `{"type":"auth","ticket":"..."}` handshake within 5 seconds; zero events are emitted before authentication.
-  - `DeviceRegistry` persists enrolled device records across restarts (`%ProgramData%\Rustrict\device_registry.json`) with native Win32 ACLs and fails closed on corrupted registry JSON.
+  - `DeviceRegistry` persists enrolled device records across restarts in the per-machine path `%ProgramData%\Rustrict\enrolled_devices.json` (overridable via `RUSTRICT_DEVICE_REGISTRY_PATH`, with automatic one-time migration from legacy `%LOCALAPPDATA%\Rustrict\enrolled_devices.json`). Intended Windows execution identity is an elevated Administrator or `LocalSystem` controller process; files use protected native Win32 ACLs (`SY`, `BA`, current user SID) verified before atomic replacement with rollback on failure, and fail closed on corrupted JSON.
   - Agent credentials are stored DPAPI-encrypted (`CryptProtectData`) with native Win32 `SetNamedSecurityInfoW` ACLs (no `icacls` shell-out) and transmitted via `X-Rustrict-Device-Id` + per-device Bearer token.
 
 ## 4. Session Security Research Lab (`crates/rustrict-session-lab`)

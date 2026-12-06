@@ -298,7 +298,7 @@ fn test_app_classifier_and_correlation_engine() {
 
 #[tokio::test]
 async fn test_device_registry_and_lab_api_endpoints() {
-    let reg = DeviceRegistry::in_memory();
+    let reg = DeviceRegistry::in_memory_for_testing();
     let (_view, tok1) = reg.enroll("win11-lab".into(), "Lab PC".into()).unwrap();
     assert!(reg.authenticate("win11-lab", &tok1));
     assert!(!reg.authenticate("win11-lab", "wrong-token"));
@@ -312,7 +312,12 @@ async fn test_device_registry_and_lab_api_endpoints() {
 
     let bus = EventBus::new(32);
     let hosts = Arc::new(parking_lot::RwLock::new(Vec::new()));
-    let state = Arc::new(AppState::new(bus, hosts, Some("op-secret".into()), None));
+    let state = Arc::new(AppState::new_for_testing(
+        bus,
+        hosts,
+        Some("op-secret".into()),
+        None,
+    ));
     let app = create_app(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -584,8 +584,12 @@ fn build_controller_runtime_state(
     String,
 > {
     let bind_cfg = rustrict::server::ControllerBindConfig::from_env(port)?;
-    let registry_path = rustrict::server::default_device_registry_path();
-    let registry = rustrict::server::DeviceRegistry::open_strict(registry_path)?;
+    let registry_path = rustrict::server::resolve_device_registry_path()?;
+    let legacy_path = rustrict::server::legacy_localappdata_registry_path();
+    let registry = rustrict::server::DeviceRegistry::open_strict_with_migration(
+        registry_path,
+        legacy_path.as_deref(),
+    )?;
 
     let token = match std::env::var("RUSTRICT_API_TOKEN") {
         Ok(val) if !val.trim().is_empty() => val,

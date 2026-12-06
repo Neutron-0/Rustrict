@@ -102,7 +102,7 @@ async fn read_ws_frame<S: AsyncReadExt + Unpin>(stream: &mut S) -> Option<(u8, V
 fn remote_plaintext_and_invalid_tls_are_rejected_and_valid_tls_loads() {
     let bus = EventBus::new(16);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let mut state = AppState::new(bus, hosts, Some("admin-secret".into()), None);
+    let mut state = AppState::new_for_testing(bus, hosts, Some("admin-secret".into()), None);
 
     let (dir, cert_path, key_path) = write_temp_tls_files("validate");
     let valid_tls = ControllerTlsConfig {
@@ -160,7 +160,7 @@ async fn https_tls_and_wss_first_frame_ticket_auth_end_to_end() {
     let (dir, cert_path, key_path) = write_temp_tls_files("e2e-wss");
     let bus = EventBus::new(32);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(
+    let state = Arc::new(AppState::new_for_testing(
         bus.clone(),
         hosts,
         Some("super-secret-admin-token".into()),
@@ -302,7 +302,7 @@ async fn https_tls_and_wss_first_frame_ticket_auth_end_to_end() {
 fn ws_ticket_origin_binding_and_expiry_and_rate_limiting() {
     let bus = EventBus::new(16);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = AppState::new(bus, hosts, Some("admin".into()), None);
+    let state = AppState::new_for_testing(bus, hosts, Some("admin".into()), None);
 
     // Ticket bound to http://localhost:3000 cannot be consumed from evil origin or without origin
     let (t, _) = state
@@ -366,7 +366,12 @@ fn device_registry_persists_across_restarts_and_fails_closed_on_corruption() {
 async fn device_token_cannot_access_admin_endpoints_or_other_device_ids() {
     let bus = EventBus::new(16);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(bus, hosts, Some("admin-token".into()), None));
+    let state = Arc::new(AppState::new_for_testing(
+        bus,
+        hosts,
+        Some("admin-token".into()),
+        None,
+    ));
     let (_view, dev_token) = state
         .device_registry
         .enroll("dev-1".to_string(), "Device 1".to_string())
@@ -542,7 +547,12 @@ async fn live_tls_server_propagates_distinct_peer_ips_and_ignores_spoofed_xff() 
     let (dir, cert_path, key_path) = write_temp_tls_files("rate-limit-peers");
     let bus = EventBus::new(16);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(bus, hosts, Some("op-secret".into()), None));
+    let state = Arc::new(AppState::new_for_testing(
+        bus,
+        hosts,
+        Some("op-secret".into()),
+        None,
+    ));
 
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
@@ -645,7 +655,7 @@ async fn live_tls_server_propagates_distinct_peer_ips_and_ignores_spoofed_xff() 
 async fn intelligence_snapshot_exposes_real_pipeline_and_forwarding_metrics() {
     let bus = EventBus::new(16);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(
+    let state = Arc::new(AppState::new_for_testing(
         bus,
         hosts,
         Some("metrics-secret".into()),
@@ -721,4 +731,240 @@ fn windivert_send_checked_accounts_ok_failed_partial_delayed_and_rate_limits_log
     }));
     assert_eq!(c.send_partial.load(Ordering::Relaxed), 1);
     assert_eq!(c.delayed_send_errors.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn windows_per_machine_registry_path_override_and_migration() {
+    use rustrict::server::resolve_device_registry_path_with;
+
+    // 1. Explicit override wins
+    let p_ovr = resolve_device_registry_path_with(|k| match k {
+        "RUSTRICT_DEVICE_REGISTRY_PATH" => Some("D:\\Custom\\reg.json".into()),
+        "ProgramData" => Some("C:\\ProgramData".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(p_ovr, PathBuf::from("D:\\Custom\\reg.json"));
+
+    if cfg!(windows) {
+        // 2. Per-machine ProgramData is used even when LOCALAPPDATA is set
+        let p_pd = resolve_device_registry_path_with(|k| match k {
+            "ProgramData" => Some("C:\\ProgramData".into()),
+            "LOCALAPPDATA" => Some("C:\\Users\\Alice\\AppData\\Local".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            p_pd,
+            PathBuf::from("C:\\ProgramData\\Rustrict\\enrolled_devices.json")
+        );
+
+        // 3. Missing ProgramData fails closed (never falls back to LOCALAPPDATA)
+        let err = resolve_device_registry_path_with(|k| match k {
+            "LOCALAPPDATA" => Some("C:\\Users\\Alice\\AppData\\Local".into()),
+            _ => None,
+        });
+        assert!(err.is_err());
+    }
+
+    // 4. Safe migration from legacy per-user file to per-machine path
+    let dir = std::env::temp_dir().join(format!("rustrict-migrate-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let legacy_dir = dir.join("legacy");
+    let machine_dir = dir.join("machine");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_path = legacy_dir.join("enrolled_devices.json");
+    let machine_path = machine_dir.join("enrolled_devices.json");
+
+    // Seed legacy registry
+    let legacy_reg = DeviceRegistry::open_strict(legacy_path.clone()).unwrap();
+    let (_v, tok) = legacy_reg
+        .enroll("migrated-dev".into(), "Migrated".into())
+        .unwrap();
+    drop(legacy_reg);
+
+    // Open per-machine registry with migration
+    let migrated_reg =
+        DeviceRegistry::open_strict_with_migration(machine_path.clone(), Some(&legacy_path))
+            .unwrap();
+    assert!(migrated_reg.authenticate("migrated-dev", &tok));
+    assert!(machine_path.exists());
+
+    #[cfg(windows)]
+    rustrict::server::verify_windows_acl(&machine_path)
+        .expect("Migrated registry must have protected restrictive Windows ACL");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn production_server_rejects_ephemeral_registry_without_test_opt_in() {
+    let bus = EventBus::new(8);
+    let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
+    let prod_ephemeral = AppState::new_with_registry(
+        bus,
+        hosts,
+        Some("op-token".into()),
+        None,
+        Arc::new(DeviceRegistry::in_memory_for_testing()),
+    );
+    let cfg = ControllerBindConfig::loopback(3001);
+    assert!(validate_controller_bind(&cfg, &prod_ephemeral).is_err());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FailStage {
+    None,
+    EnsureDir,
+    ApplyDirAcl,
+    WriteTemp,
+    ApplyTempAcl,
+    VerifyTempAcl,
+    AtomicReplace,
+    VerifyFinalAcl,
+}
+
+struct StageInjectedOps {
+    fail_stage: parking_lot::Mutex<FailStage>,
+    inner: rustrict::server::RealFilePersistenceOps,
+}
+
+impl StageInjectedOps {
+    fn new() -> Self {
+        Self {
+            fail_stage: parking_lot::Mutex::new(FailStage::None),
+            inner: rustrict::server::RealFilePersistenceOps,
+        }
+    }
+
+    fn set_fail(&self, s: FailStage) {
+        *self.fail_stage.lock() = s;
+    }
+
+    fn check(&self, s: FailStage) -> Result<(), String> {
+        if *self.fail_stage.lock() == s {
+            Err("Injected stage failure".into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl rustrict::server::PersistenceOps for StageInjectedOps {
+    fn ensure_dir(&self, dir: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::EnsureDir)?;
+        self.inner.ensure_dir(dir)
+    }
+
+    fn apply_dir_acl(&self, dir: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::ApplyDirAcl)?;
+        self.inner.apply_dir_acl(dir)
+    }
+
+    fn write_temp(&self, tmp: &std::path::Path, json: &str) -> Result<(), String> {
+        self.check(FailStage::WriteTemp)?;
+        self.inner.write_temp(tmp, json)
+    }
+
+    fn apply_temp_acl(&self, tmp: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::ApplyTempAcl)?;
+        self.inner.apply_temp_acl(tmp)
+    }
+
+    fn verify_temp_acl(&self, tmp: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::VerifyTempAcl)?;
+        self.inner.verify_temp_acl(tmp)
+    }
+
+    fn backup_existing(
+        &self,
+        target: &std::path::Path,
+        backup: &std::path::Path,
+    ) -> Result<bool, String> {
+        self.inner.backup_existing(target, backup)
+    }
+
+    fn atomic_replace(
+        &self,
+        tmp: &std::path::Path,
+        target: &std::path::Path,
+    ) -> Result<(), String> {
+        self.check(FailStage::AtomicReplace)?;
+        self.inner.atomic_replace(tmp, target)
+    }
+
+    fn verify_final_acl(&self, target: &std::path::Path) -> Result<(), String> {
+        self.check(FailStage::VerifyFinalAcl)?;
+        self.inner.verify_final_acl(target)
+    }
+
+    fn restore_backup(
+        &self,
+        backup: &std::path::Path,
+        target: &std::path::Path,
+    ) -> Result<(), String> {
+        self.inner.restore_backup(backup, target)
+    }
+
+    fn remove_file_best_effort(&self, path: &std::path::Path) {
+        self.inner.remove_file_best_effort(path);
+    }
+}
+
+#[test]
+fn file_registry_backend_stays_coherent_across_every_persistence_failure_stage() {
+    let dir = std::env::temp_dir().join(format!("rustrict-stage-fail-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let reg_path = dir.join("enrolled_devices.json");
+
+    let ops = Arc::new(StageInjectedOps::new());
+    let backend = Arc::new(rustrict::server::FileRegistryBackend::with_ops(
+        reg_path.clone(),
+        ops.clone(),
+    ));
+    let reg = DeviceRegistry::with_backend(backend);
+
+    // Baseline: enroll dev-1 cleanly
+    let (_v, tok1) = reg.enroll("dev-1".into(), "Primary".into()).unwrap();
+    assert!(reg.authenticate("dev-1", &tok1));
+
+    #[cfg(windows)]
+    rustrict::server::verify_windows_acl(&reg_path).expect("initial file ACL must be valid");
+
+    // Inject failure at EVERY stage during rotation (including post-replace VerifyFinalAcl!)
+    for stage in [
+        FailStage::EnsureDir,
+        FailStage::ApplyDirAcl,
+        FailStage::WriteTemp,
+        FailStage::ApplyTempAcl,
+        FailStage::VerifyTempAcl,
+        FailStage::AtomicReplace,
+        FailStage::VerifyFinalAcl,
+    ] {
+        ops.set_fail(stage);
+        assert!(
+            reg.rotate("dev-1").is_err(),
+            "rotation must fail when stage fails"
+        );
+        // Old token MUST remain valid in memory, rotation_count MUST remain 0, no leftover .tmp/.bak
+        assert!(reg.authenticate("dev-1", &tok1));
+        assert_eq!(reg.list()[0].rotation_count, 0);
+        assert!(!reg_path.with_extension("json.tmp").exists());
+        assert!(!reg_path.with_extension("json.bak").exists());
+
+        // Simulated restart MUST still see dev-1 with rotation_count == 0
+        let restarted = DeviceRegistry::open_strict(reg_path.clone()).unwrap();
+        assert_eq!(restarted.list().len(), 1);
+        assert_eq!(restarted.list()[0].rotation_count, 0);
+        assert!(restarted.authenticate("dev-1", &tok1));
+    }
+
+    // Clear failure -> rotation succeeds cleanly
+    ops.set_fail(FailStage::None);
+    let (v2, tok2) = reg.rotate("dev-1").unwrap();
+    assert_eq!(v2.rotation_count, 1);
+    assert!(!reg.authenticate("dev-1", &tok1));
+    assert!(reg.authenticate("dev-1", &tok2));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

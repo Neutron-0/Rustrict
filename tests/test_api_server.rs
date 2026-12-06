@@ -18,7 +18,12 @@ fn sample_host() -> Host {
 async fn test_rest_status_endpoint_public() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![sample_host()]));
-    let state = Arc::new(AppState::new(bus, hosts, Some("secret123".into()), None));
+    let state = Arc::new(AppState::new_for_testing(
+        bus,
+        hosts,
+        Some("secret123".into()),
+        None,
+    ));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -37,7 +42,12 @@ async fn test_rest_status_endpoint_public() {
 async fn test_rest_hosts_endpoint_requires_auth() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![sample_host()]));
-    let state = Arc::new(AppState::new(bus, hosts, Some("secret123".into()), None));
+    let state = Arc::new(AppState::new_for_testing(
+        bus,
+        hosts,
+        Some("secret123".into()),
+        None,
+    ));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -68,7 +78,7 @@ async fn test_agent_telemetry_post_endpoint() {
     let bus = EventBus::new(10);
     let mut rx = bus.subscribe();
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let mut app_state = AppState::new(bus, hosts, None, None);
+    let mut app_state = AppState::new_for_testing(bus, hosts, None, None);
     app_state.allow_insecure_dev_mode = true;
     let state = Arc::new(app_state);
 
@@ -114,7 +124,12 @@ async fn test_agent_telemetry_post_endpoint() {
 async fn test_agent_telemetry_requires_auth_when_configured() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(bus, hosts, Some("agent-secret".into()), None));
+    let state = Arc::new(AppState::new_for_testing(
+        bus,
+        hosts,
+        Some("agent-secret".into()),
+        None,
+    ));
 
     let app = create_app(state);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -176,7 +191,7 @@ async fn test_router_rest_endpoints_return_real_engine_state() {
 
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let mut app_state = AppState::new(bus, hosts, None, Some(engine));
+    let mut app_state = AppState::new_for_testing(bus, hosts, None, Some(engine));
     app_state.allow_insecure_dev_mode = true;
     let state = Arc::new(app_state);
 
@@ -213,7 +228,7 @@ async fn test_router_rest_endpoints_return_real_engine_state() {
 async fn test_api_body_limit_enforced() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let mut app_state = AppState::new(bus, hosts, None, None);
+    let mut app_state = AppState::new_for_testing(bus, hosts, None, None);
     app_state.allow_insecure_dev_mode = true;
     let state = Arc::new(app_state);
 
@@ -243,7 +258,7 @@ async fn test_api_body_limit_enforced() {
 async fn test_ws_origin_and_auth_validation() {
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(
+    let state = Arc::new(AppState::new_for_testing(
         bus,
         hosts,
         Some("ws-secret-key".into()),
@@ -317,7 +332,7 @@ async fn test_fail_closed_when_auth_token_missing_and_remote_bind_guard() {
 
     let bus = EventBus::new(10);
     let hosts = Arc::new(parking_lot::RwLock::new(vec![]));
-    let state = Arc::new(AppState::new(bus, hosts, None, None));
+    let state = Arc::new(AppState::new_for_testing(bus, hosts, None, None));
 
     let remote_cfg = ControllerBindConfig {
         bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 3001),

@@ -8,9 +8,12 @@ pub use correlation::{
     ConnectionTupleKey, CorrelatedFlowState, CorrelationConfig, CorrelationEngine,
     CorrelationSnapshot,
 };
+#[cfg(windows)]
+pub use device_registry::verify_windows_acl;
 pub use device_registry::{
-    default_device_registry_path, restrict_windows_acl, DeviceRegistry, EnrolledDeviceView,
-    RegistryBackend,
+    legacy_localappdata_registry_path, resolve_device_registry_path,
+    resolve_device_registry_path_with, restrict_windows_acl, DeviceRegistry, EnrolledDeviceView,
+    FileRegistryBackend, PersistenceOps, RealFilePersistenceOps, RegistryBackend,
 };
 pub use event_bus::{EngineEvent, EventBus};
 pub use routes::{create_app, AppState, LabManager, StatusResponse, WsTicketStore};
@@ -102,6 +105,15 @@ pub fn validate_controller_bind(
     cfg: &ControllerBindConfig,
     state: &AppState,
 ) -> Result<(), String> {
+    if state.device_registry.persistence_path().is_none()
+        && !state.allow_ephemeral_registry_for_tests
+    {
+        return Err(
+            "Refusing to start controller with an ephemeral in-memory DeviceRegistry outside explicit test mode"
+                .to_string(),
+        );
+    }
+
     if cfg.trusted_proxy_mode && !cfg.bind_addr.ip().is_loopback() {
         return Err(format!(
             "Refusing non-loopback bind {} when RUSTRICT_TRUSTED_PROXY=1: reverse-proxy backends must bind exclusively to loopback",

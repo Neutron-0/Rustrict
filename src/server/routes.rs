@@ -59,6 +59,8 @@ pub struct AppState {
     pub lab_manager: Arc<LabManager>,
     /// Must be explicitly enabled ONLY for isolated local dev/tests without a token.
     pub allow_insecure_dev_mode: bool,
+    /// Must be true ONLY in tests/dev; production `run_server*` paths reject ephemeral registries.
+    pub allow_ephemeral_registry_for_tests: bool,
     /// Optional additional trusted CORS origins (loopback origins are always permitted).
     pub trusted_origins: Vec<String>,
     /// True only when explicitly running behind a trusted reverse proxy that sets X-Forwarded-For.
@@ -162,21 +164,26 @@ impl WsTicketStore {
 }
 
 impl AppState {
-    pub fn new(
+    /// Creates an `AppState` with an ephemeral in-memory `DeviceRegistry` strictly for tests.
+    /// Production code must use `AppState::new_with_registry` with `DeviceRegistry::open_strict*`.
+    pub fn new_for_testing(
         event_bus: EventBus,
         hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
         auth_token: Option<String>,
         router_engine: Option<Arc<PolicyExecutionEngine>>,
     ) -> Self {
-        Self::new_with_registry(
+        let mut s = Self::new_with_registry(
             event_bus,
             hosts,
             auth_token,
             router_engine,
-            Arc::new(DeviceRegistry::default()),
-        )
+            Arc::new(DeviceRegistry::in_memory_for_testing()),
+        );
+        s.allow_ephemeral_registry_for_tests = true;
+        s
     }
 
+    /// Creates a production `AppState` backed by a persistent `DeviceRegistry`.
     pub fn new_with_registry(
         event_bus: EventBus,
         hosts: Arc<parking_lot::RwLock<Vec<Host>>>,
@@ -197,6 +204,7 @@ impl AppState {
             correlation,
             lab_manager: Arc::new(LabManager::new()),
             allow_insecure_dev_mode: false,
+            allow_ephemeral_registry_for_tests: false,
             trusted_origins: Vec::new(),
             trusted_proxy_mode: false,
             ws_tickets: WsTicketStore::new(),
