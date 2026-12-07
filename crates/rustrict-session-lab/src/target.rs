@@ -11,7 +11,7 @@ use hyper_util::service::TowerToHyperService;
 use parking_lot::RwLock;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use tokio::sync::oneshot;
@@ -59,18 +59,56 @@ pub fn validate_bind_scope(cfg: &LabBindConfig) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone)]
+pub struct LabTargetConfig {
+    pub bind_cfg: LabBindConfig,
+    pub session_ttl_ms: u64,
+    pub allowed_origin: Option<String>,
+}
+
+impl Default for LabTargetConfig {
+    fn default() -> Self {
+        Self {
+            bind_cfg: LabBindConfig::default(),
+            session_ttl_ms: 300_000,
+            allowed_origin: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct SessionEntry {
     username: String,
     csrf_token: String,
+    family_id: String,
+    expires_at_ms: u64,
     active: bool,
+}
+
+#[derive(Clone)]
+struct TicketEntry {
+    session_token: String,
+    origin: Option<String>,
+    expires_at_ms: u64,
+    used: bool,
 }
 
 #[derive(Clone)]
 struct TargetState {
     profile: LabProfile,
+    session_ttl_ms: u64,
+    allowed_origin: Option<String>,
     sessions: Arc<RwLock<HashMap<String, SessionEntry>>>,
-    revoked_tokens: Arc<RwLock<HashSet<String>>>,
+    /// Maps revoked/rotated token -> family_id so replay triggers reuse detection & family revocation.
+    revoked_tokens: Arc<RwLock<HashMap<String, String>>>,
+    tickets: Arc<RwLock<HashMap<String, TicketEntry>>>,
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 pub struct SyntheticTargetHandle {
@@ -113,6 +151,21 @@ pub async fn start_synthetic_target(
     profile: LabProfile,
     bind_cfg: LabBindConfig,
 ) -> Result<SyntheticTargetHandle, String> {
+    start_synthetic_target_with_config(
+        profile,
+        LabTargetConfig {
+            bind_cfg,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn start_synthetic_target_with_config(
+    profile: LabProfile,
+    cfg: LabTargetConfig,
+) -> Result<SyntheticTargetHandle, String> {
+    let bind_cfg = cfg.bind_cfg;
     validate_bind_scope(&bind_cfg)?;
     let addr = SocketAddr::new(bind_cfg.bind_ip, bind_cfg.port);
     let listener = tokio::net::TcpListener::bind(addr)
@@ -122,8 +175,11 @@ pub async fn start_synthetic_target(
 
     let state = Arc::new(TargetState {
         profile,
+        session_ttl_ms: cfg.session_ttl_ms,
+        allowed_origin: cfg.allowed_origin,
         sessions: Arc::new(RwLock::new(HashMap::new())),
-        revoked_tokens: Arc::new(RwLock::new(HashSet::new())),
+        revoked_tokens: Arc::new(RwLock::new(HashMap::new())),
+        tickets: Arc::new(RwLock::new(HashMap::new())),
     });
 
     let app = Router::new()
@@ -131,6 +187,9 @@ pub async fn start_synthetic_target(
         .route("/auth/me", get(handle_me))
         .route("/auth/rotate", post(handle_rotate))
         .route("/auth/logout", post(handle_logout))
+        .route("/auth/revoke", post(handle_revoke))
+        .route("/auth/ticket", post(handle_issue_ticket))
+        .route("/auth/redeem-ticket", post(handle_redeem_ticket))
         .route("/account/action", post(handle_action))
         .with_state(state);
 
@@ -254,6 +313,14 @@ async fn handle_login(State(state): State<Arc<TargetState>>) -> impl IntoRespons
             .into_response();
     };
 
+    let Ok(family_id) = generate_synthetic_token() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "CSPRNG failure" })),
+        )
+            .into_response();
+    };
+
     {
         let mut sessions = state.sessions.write();
         sessions.insert(
@@ -261,6 +328,8 @@ async fn handle_login(State(state): State<Arc<TargetState>>) -> impl IntoRespons
             SessionEntry {
                 username: "lab-user".to_string(),
                 csrf_token: csrf_token.clone(),
+                family_id,
+                expires_at_ms: now_ms().saturating_add(state.session_ttl_ms),
                 active: true,
             },
         );
@@ -319,23 +388,42 @@ async fn handle_me(
         );
     };
 
-    if state.profile == LabProfile::Hardened && state.revoked_tokens.read().contains(&token) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(serde_json::json!({ "ok": false, "error": "session revoked" })),
-        );
+    if state.profile == LabProfile::Hardened {
+        if let Some(family_id) = state.revoked_tokens.read().get(&token).cloned() {
+            // Reuse detection: invalidate all active sessions in the compromised family.
+            let mut sessions = state.sessions.write();
+            for entry in sessions.values_mut() {
+                if entry.family_id == family_id {
+                    entry.active = false;
+                }
+            }
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": "session revoked",
+                    "reuse_detected": true
+                })),
+            );
+        }
     }
 
+    let now = now_ms();
     let sessions = state.sessions.read();
     match sessions.get(&token) {
-        Some(entry) if entry.active || state.profile == LabProfile::Insecure => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "ok": true,
-                "user": entry.username,
-                "profile": format!("{:?}", state.profile),
-            })),
-        ),
+        Some(entry)
+            if (entry.active && now <= entry.expires_at_ms)
+                || state.profile == LabProfile::Insecure =>
+        {
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "user": entry.username,
+                    "profile": format!("{:?}", state.profile),
+                })),
+            )
+        }
         _ => (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({ "ok": false, "error": "invalid or expired session" })),
@@ -375,14 +463,27 @@ async fn handle_rotate(
                 );
             };
             let mut sessions = state.sessions.write();
-            let Some(old_entry) = sessions.remove(&old_token) else {
+            let Some(mut old_entry) = sessions.remove(&old_token) else {
                 return (
                     StatusCode::UNAUTHORIZED,
                     HeaderMap::new(),
                     Json(serde_json::json!({ "ok": false, "error": "invalid session" })),
                 );
             };
-            state.revoked_tokens.write().insert(old_token);
+            if !old_entry.active || now_ms() > old_entry.expires_at_ms {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    HeaderMap::new(),
+                    Json(
+                        serde_json::json!({ "ok": false, "error": "expired or inactive session" }),
+                    ),
+                );
+            }
+            state
+                .revoked_tokens
+                .write()
+                .insert(old_token, old_entry.family_id.clone());
+            old_entry.expires_at_ms = now_ms().saturating_add(state.session_ttl_ms);
             sessions.insert(new_token.clone(), old_entry);
 
             let mut resp_headers = HeaderMap::new();
@@ -416,16 +517,167 @@ async fn handle_logout(
             Json(serde_json::json!({ "ok": true, "invalidated": false })),
         ),
         LabProfile::Hardened => {
-            if let Some(entry) = state.sessions.write().get_mut(&token) {
-                entry.active = false;
-            }
-            state.revoked_tokens.write().insert(token);
+            let family = {
+                let mut sessions = state.sessions.write();
+                if let Some(entry) = sessions.get_mut(&token) {
+                    entry.active = false;
+                    entry.family_id.clone()
+                } else {
+                    String::new()
+                }
+            };
+            state.revoked_tokens.write().insert(token, family);
             (
                 StatusCode::OK,
                 Json(serde_json::json!({ "ok": true, "invalidated": true })),
             )
         }
     }
+}
+
+async fn handle_revoke(
+    State(state): State<Arc<TargetState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(token) = extract_session_token(&headers, None) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "missing session" })),
+        );
+    };
+    let family = {
+        let mut sessions = state.sessions.write();
+        if let Some(entry) = sessions.get_mut(&token) {
+            entry.active = false;
+            entry.family_id.clone()
+        } else {
+            String::new()
+        }
+    };
+    state.revoked_tokens.write().insert(token, family);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "revoked": true })),
+    )
+}
+
+async fn handle_issue_ticket(
+    State(state): State<Arc<TargetState>>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let Some(token) = extract_session_token(&headers, None) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "missing session" })),
+        );
+    };
+    let now = now_ms();
+    let active = state
+        .sessions
+        .read()
+        .get(&token)
+        .map(|e| e.active && now <= e.expires_at_ms)
+        .unwrap_or(false);
+    if !active {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "invalid or expired session" })),
+        );
+    }
+    let Ok(ticket_raw) = generate_synthetic_token() else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "CSPRNG failure" })),
+        );
+    };
+    let ticket = format!(
+        "{}TKT_{}",
+        SYNTHETIC_TOKEN_PREFIX,
+        &ticket_raw[SYNTHETIC_TOKEN_PREFIX.len()..]
+    );
+    let origin = state.allowed_origin.clone().or_else(|| {
+        headers
+            .get("origin")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string())
+    });
+    state.tickets.write().insert(
+        ticket.clone(),
+        TicketEntry {
+            session_token: token,
+            origin,
+            expires_at_ms: now.saturating_add(state.session_ttl_ms),
+            used: false,
+        },
+    );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "ticket": ticket })),
+    )
+}
+
+async fn handle_redeem_ticket(
+    State(state): State<Arc<TargetState>>,
+    headers: HeaderMap,
+    Json(body): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let ticket = body.get("ticket").and_then(|v| v.as_str()).unwrap_or("");
+    let req_origin = headers
+        .get("origin")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+    let now = now_ms();
+
+    let mut tickets = state.tickets.write();
+    let Some(entry) = tickets.get_mut(ticket) else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "unknown ticket" })),
+        );
+    };
+    if entry.used {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": "ticket already redeemed",
+                "reuse_detected": true
+            })),
+        );
+    }
+    if now > entry.expires_at_ms {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "ticket expired" })),
+        );
+    }
+    if state.profile == LabProfile::Hardened {
+        if let Some(ref expected_origin) = entry.origin {
+            if req_origin.as_deref() != Some(expected_origin.as_str()) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(serde_json::json!({ "ok": false, "error": "origin mismatch" })),
+                );
+            }
+        }
+    }
+    let session_valid = state
+        .sessions
+        .read()
+        .get(&entry.session_token)
+        .map(|s| s.active && now <= s.expires_at_ms)
+        .unwrap_or(false);
+    if !session_valid {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "ok": false, "error": "backing session inactive" })),
+        );
+    }
+    entry.used = true;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "ok": true, "redeemed": true })),
+    )
 }
 
 async fn handle_action(
@@ -446,7 +698,10 @@ async fn handle_action(
         );
     };
     if state.profile == LabProfile::Hardened {
-        if !entry.active || state.revoked_tokens.read().contains(&token) {
+        if !entry.active
+            || now_ms() > entry.expires_at_ms
+            || state.revoked_tokens.read().contains_key(&token)
+        {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(serde_json::json!({ "ok": false, "error": "session inactive" })),

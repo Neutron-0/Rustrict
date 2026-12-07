@@ -87,8 +87,11 @@ fn wrap_tls_record(hs: &[u8]) -> Vec<u8> {
     rec
 }
 
+static LAST_FILTER_TEST_MUTEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 #[test]
 fn test_inspect_policy_selection_and_scope_filter() {
+    let _filter_guard = LAST_FILTER_TEST_MUTEX.lock();
     let limiter = TrafficLimiter::new();
     limiter.set_dry_run_for_testing(true);
 
@@ -417,6 +420,7 @@ fn test_sequence_aware_tcp_reassembly_ooo_retransmit_gap_overlap_and_timeout() {
 
 #[test]
 fn test_ipv6_inspect_filter_and_packet_parsing_with_extension_headers() {
+    let _filter_guard = LAST_FILTER_TEST_MUTEX.lock();
     use rustrict::limiter::divert::build_target_filter_dual;
     use std::net::Ipv6Addr;
 
@@ -466,4 +470,173 @@ fn test_ipv6_inspect_filter_and_packet_parsing_with_extension_headers() {
 
     limiter.uninspect_v6(&v6);
     assert_eq!(LAST_OPENED_FILTER.lock().clone().unwrap(), "false");
+}
+
+fn build_v6_packet(
+    src: std::net::Ipv6Addr,
+    dst: std::net::Ipv6Addr,
+    first_next_hdr: u8,
+    ext_and_l4: &[u8],
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(40 + ext_and_l4.len());
+    pkt.extend_from_slice(&[0x60, 0x00, 0x00, 0x00]);
+    pkt.extend_from_slice(&(ext_and_l4.len() as u16).to_be_bytes());
+    pkt.push(first_next_hdr);
+    pkt.push(64);
+    pkt.extend_from_slice(&src.octets());
+    pkt.extend_from_slice(&dst.octets());
+    pkt.extend_from_slice(ext_and_l4);
+    pkt
+}
+
+#[test]
+fn test_ipv6_udp_fragments_malformed_extension_chains_and_shaping_parity() {
+    let _filter_guard = LAST_FILTER_TEST_MUTEX.lock();
+    use rustrict::limiter::divert::ForwardingDecision;
+    use rustrict::types::{BitRate, Direction};
+    use std::net::Ipv6Addr;
+
+    let limiter = TrafficLimiter::new();
+    limiter.set_dry_run_for_testing(true);
+    let managed_v6: Ipv6Addr = "2001:db8::99".parse().unwrap();
+    let remote_v6: Ipv6Addr = "2606:4700:4700::1111".parse().unwrap();
+    let unmanaged_v6: Ipv6Addr = "2001:db8::dead".parse().unwrap();
+    limiter.inspect_v6(managed_v6).unwrap();
+
+    // 1. Valid IPv6 UDP DNS query with Routing + Destination Options chain
+    let mut dns_udp = Vec::new();
+    // Routing (43) -> next 60, len 0 (8 bytes)
+    dns_udp.extend_from_slice(&[60, 0, 0, 0, 0, 0, 0, 0]);
+    // Dest Opts (60) -> next 17 (UDP), len 0 (8 bytes)
+    dns_udp.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0]);
+    // Minimal valid DNS query for example.com
+    let mut dns_payload = vec![
+        0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+    dns_payload.extend_from_slice(&[7]);
+    dns_payload.extend_from_slice(b"example");
+    dns_payload.extend_from_slice(&[3]);
+    dns_payload.extend_from_slice(b"com");
+    dns_payload.extend_from_slice(&[0, 0x00, 0x01, 0x00, 0x01]);
+    let udp_len = (8 + dns_payload.len()) as u16;
+    dns_udp.extend_from_slice(&5353u16.to_be_bytes());
+    dns_udp.extend_from_slice(&53u16.to_be_bytes());
+    dns_udp.extend_from_slice(&udp_len.to_be_bytes());
+    dns_udp.extend_from_slice(&[0, 0]);
+    dns_udp.extend_from_slice(&dns_payload);
+
+    let pkt_udp = build_v6_packet(managed_v6, remote_v6, 43, &dns_udp);
+    assert!(limiter.enqueue_inspection(&pkt_udp));
+
+    // 2. Non-initial IPv6 fragment (Fragment Header 44, frag_offset=1, next=6) -> tracked in FlowTracker & Correlation without L4 misparse
+    let mut frag_body = vec![6, 0, 0x00, 0x08, 0xaa, 0xbb, 0xcc, 0xdd];
+    frag_body.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    let pkt_frag = build_v6_packet(managed_v6, remote_v6, 44, &frag_body);
+    assert!(limiter.enqueue_inspection(&pkt_frag));
+
+    // 3. Unsupported / encrypted ESP (50) header -> tracked as L3 flow without L4 misparse
+    let pkt_esp = build_v6_packet(managed_v6, remote_v6, 50, &[1, 2, 3, 4, 5, 6, 7, 8]);
+    assert!(limiter.enqueue_inspection(&pkt_esp));
+
+    // 4. Unmanaged IPv6 pair -> filtered out from managed attribution
+    let pkt_unmanaged = build_v6_packet(unmanaged_v6, remote_v6, 59, &[]);
+    assert!(limiter.enqueue_inspection(&pkt_unmanaged));
+
+    // 5. Malformed truncated IPv6 UDP packet & excessive (>8) extension-header chain -> counted in malformed_packets
+    let bad_udp = build_v6_packet(managed_v6, remote_v6, 17, &[0x01, 0x02, 0x03, 0x04]);
+    let mut chain_9 = Vec::new();
+    for _ in 0..9 {
+        chain_9.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+    let excessive_chain = build_v6_packet(managed_v6, remote_v6, 0, &chain_9);
+    assert!(limiter.enqueue_inspection(&bad_udp));
+    assert!(limiter.enqueue_inspection(&excessive_chain));
+
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    let snap = limiter.correlation_engine().unwrap().snapshot();
+    let im = snap.inspection_metrics.unwrap();
+    assert!(im.enqueued >= 6);
+    assert!(
+        im.malformed_packets >= 2,
+        "truncated UDP and >8 ext chain must record malformed: {:?}",
+        im
+    );
+    assert!(snap.ipv6_flow_count >= 2);
+    assert!(snap.udp_flow_count >= 1);
+    assert!(snap.capability_report.ipv6_inspection);
+    assert!(snap.capability_report.ipv6_shaping);
+    assert!(snap.recent_events.iter().any(|ev| {
+        serde_json::to_string(ev)
+            .map(|s| s.contains("example.com"))
+            .unwrap_or(false)
+    }));
+    assert!(!snap
+        .flows
+        .iter()
+        .any(|f| f.tuple.managed_ip == std::net::IpAddr::V6(unmanaged_v6)));
+
+    // 6. IPv6 shaping & blocking parity in forwarding path
+    limiter
+        .limit_v6(managed_v6, Direction::Outgoing, BitRate(8_000))
+        .unwrap();
+    let mut big_tcp = vec![0u8; 1500];
+    big_tcp[12] = 0x50; // data offset = 20
+    big_tcp[13] = 0x18; // PSH+ACK
+    let big_v6 = build_v6_packet(managed_v6, remote_v6, 6, &big_tcp);
+    // First burst exhausts bucket / delays subsequent packet
+    let _ = limiter.evaluate_v6_packet_forwarding(&big_v6);
+    let second = limiter.evaluate_v6_packet_forwarding(&big_v6);
+    assert!(
+        matches!(
+            second,
+            ForwardingDecision::Delay(_) | ForwardingDecision::Drop
+        ),
+        "IPv6 token bucket must pace/drop after burst, got {:?}",
+        second
+    );
+
+    // Pure TCP SYN/ACK control packet must bypass rate penalty
+    let mut syn_tcp = vec![0u8; 20];
+    syn_tcp[12] = 0x50;
+    syn_tcp[13] = 0x02; // SYN
+    let syn_v6 = build_v6_packet(managed_v6, remote_v6, 6, &syn_tcp);
+    assert_eq!(
+        limiter.evaluate_v6_packet_forwarding(&syn_v6),
+        ForwardingDecision::Forward
+    );
+
+    // Block IPv6 host -> Drop
+    limiter.block_v6(managed_v6).unwrap();
+    assert_eq!(
+        limiter.evaluate_v6_packet_forwarding(&big_v6),
+        ForwardingDecision::Drop
+    );
+    limiter.unlimit_v6(&managed_v6);
+    limiter.uninspect_v6(&managed_v6);
+}
+
+#[test]
+fn test_inspection_pipeline_saturation_under_ipv6_burst() {
+    use rustrict::monitor::pipeline::InspectionPipeline;
+    use std::net::Ipv6Addr;
+
+    let pipe = InspectionPipeline::new(16, |_pkt, _m| {
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    });
+    let pkt = build_v6_packet(
+        "2001:db8::1".parse::<Ipv6Addr>().unwrap(),
+        "2001:db8::2".parse::<Ipv6Addr>().unwrap(),
+        59,
+        &[],
+    );
+    let mut dropped = 0u64;
+    for _ in 0..80 {
+        if !pipe.try_enqueue(&pkt) {
+            dropped += 1;
+        }
+    }
+    let m = pipe.snapshot_metrics();
+    assert!(dropped > 0);
+    assert_eq!(m.dropped_queue_full, dropped);
+    pipe.shutdown();
 }

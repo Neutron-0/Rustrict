@@ -261,6 +261,7 @@ pub fn build_target_filter_dual(v4_ips: &[Ipv4Addr], v6_ips: &[Ipv6Addr]) -> Str
 #[derive(Clone)]
 pub struct TrafficLimiter {
     rules: Arc<RwLock<HashMap<Ipv4Addr, HostLimitRule>>>,
+    rules_v6: Arc<RwLock<HashMap<Ipv6Addr, HostLimitRule>>>,
     fault_profiles: Arc<RwLock<HashMap<Ipv4Addr, FaultProfile>>>,
     inspected_hosts: Arc<RwLock<HashSet<Ipv4Addr>>>,
     inspected_v6_hosts: Arc<RwLock<HashSet<Ipv6Addr>>>,
@@ -292,6 +293,7 @@ impl Default for TrafficLimiter {
 impl TrafficLimiter {
     pub fn new() -> Self {
         let rules = Arc::new(RwLock::new(HashMap::new()));
+        let rules_v6 = Arc::new(RwLock::new(HashMap::new()));
         let fault_profiles = Arc::new(RwLock::new(HashMap::new()));
         let inspected_hosts = Arc::new(RwLock::new(HashSet::new()));
         let inspected_v6_hosts = Arc::new(RwLock::new(HashSet::new()));
@@ -311,6 +313,7 @@ impl TrafficLimiter {
         )))));
 
         let p_rules = Arc::clone(&rules);
+        let p_rules_v6 = Arc::clone(&rules_v6);
         let p_faults = Arc::clone(&fault_profiles);
         let p_inspected = Arc::clone(&inspected_hosts);
         let p_inspected_v6 = Arc::clone(&inspected_v6_hosts);
@@ -339,7 +342,7 @@ impl TrafficLimiter {
                     corr_guard.as_deref(),
                 );
             } else if version == 6 && pkt.data.len() >= 40 {
-                let managed_v6: Vec<Ipv6Addr> = p_inspected_v6.read().iter().copied().collect();
+                let managed_v6 = collect_v6_target_ips(&p_rules_v6, &p_inspected_v6);
                 if !observe_ipv6_slice(
                     &pkt.data,
                     &p_tracker,
@@ -356,8 +359,13 @@ impl TrafficLimiter {
             }
         }));
 
+        if let Some(ref engine) = *correlation.read() {
+            engine.attach_inspection_metrics(inspection_pipeline.metrics());
+        }
+
         Self {
             rules,
+            rules_v6,
             fault_profiles,
             inspected_hosts,
             inspected_v6_hosts,
@@ -433,7 +441,7 @@ impl TrafficLimiter {
             }
         } else if self.dry_run.load(Ordering::Relaxed) {
             let ips = collect_target_ips(&self.rules, &self.fault_profiles, &self.inspected_hosts);
-            let v6_ips = self.inspected_v6_ips();
+            let v6_ips = collect_v6_target_ips(&self.rules_v6, &self.inspected_v6_hosts);
             *LAST_OPENED_FILTER.lock() = Some(build_target_filter_dual(&ips, &v6_ips));
         }
     }
@@ -482,7 +490,7 @@ impl TrafficLimiter {
                 corr.as_deref(),
             );
         } else if version == 6 {
-            let managed_v6 = self.inspected_v6_ips();
+            let managed_v6 = collect_v6_target_ips(&self.rules_v6, &self.inspected_v6_hosts);
             let _ = observe_ipv6_slice(
                 pkt,
                 &self.flow_tracker,
@@ -666,6 +674,7 @@ impl TrafficLimiter {
     pub fn uninspect_v6(&self, ip: &Ipv6Addr) {
         self.inspected_v6_hosts.write().remove(ip);
         if self.rules.read().is_empty()
+            && self.rules_v6.read().is_empty()
             && self.fault_profiles.read().is_empty()
             && self.inspected_hosts.read().is_empty()
             && self.inspected_v6_hosts.read().is_empty()
@@ -680,6 +689,90 @@ impl TrafficLimiter {
         let mut ips: Vec<Ipv6Addr> = self.inspected_v6_hosts.read().iter().copied().collect();
         ips.sort();
         ips
+    }
+
+    /// Applies a token-bucket rate limit to an authorized IPv6 host in the forwarding path.
+    pub fn limit_v6(
+        &self,
+        ip: Ipv6Addr,
+        direction: Direction,
+        rate: BitRate,
+    ) -> Result<(), String> {
+        let ul_bucket = if direction.includes_outgoing() {
+            Some(Arc::new(SharedTokenBucket::new(rate.0, None)))
+        } else {
+            None
+        };
+        let dl_bucket = if direction.includes_incoming() {
+            Some(Arc::new(SharedTokenBucket::new(rate.0, None)))
+        } else {
+            None
+        };
+        let was_running = self.running.load(Ordering::SeqCst);
+        self.rules_v6.write().insert(
+            ip,
+            HostLimitRule {
+                direction,
+                rate: Some(rate),
+                blocked: false,
+                ul_bucket,
+                dl_bucket,
+            },
+        );
+        LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = self.ensure_started() {
+            self.rules_v6.write().remove(&ip);
+            return Err(e);
+        }
+        if was_running || self.dry_run.load(Ordering::Relaxed) {
+            self.reload_filter();
+        }
+        Ok(())
+    }
+
+    /// Blocks traffic to/from an authorized IPv6 host in the forwarding path.
+    pub fn block_v6(&self, ip: Ipv6Addr) -> Result<(), String> {
+        let was_running = self.running.load(Ordering::SeqCst);
+        self.rules_v6.write().insert(
+            ip,
+            HostLimitRule {
+                direction: Direction::Both,
+                rate: None,
+                blocked: true,
+                ul_bucket: None,
+                dl_bucket: None,
+            },
+        );
+        LIMITER_ACTIVATION_COUNT.fetch_add(1, Ordering::SeqCst);
+        if let Err(e) = self.ensure_started() {
+            self.rules_v6.write().remove(&ip);
+            return Err(e);
+        }
+        if was_running || self.dry_run.load(Ordering::Relaxed) {
+            self.reload_filter();
+        }
+        Ok(())
+    }
+
+    /// Removes any active IPv6 shaping/block rule for `ip`.
+    pub fn unlimit_v6(&self, ip: &Ipv6Addr) {
+        self.rules_v6.write().remove(ip);
+        if self.rules.read().is_empty()
+            && self.rules_v6.read().is_empty()
+            && self.fault_profiles.read().is_empty()
+            && self.inspected_hosts.read().is_empty()
+            && self.inspected_v6_hosts.read().is_empty()
+        {
+            self.stop();
+        } else {
+            self.reload_filter();
+        }
+    }
+
+    /// Evaluates the forwarding decision for a raw IPv6 packet against current `rules_v6`.
+    pub fn evaluate_v6_packet_forwarding(&self, pkt: &[u8]) -> ForwardingDecision {
+        let map = self.rules_v6.read();
+        evaluate_v6_forwarding_decision(pkt, &map)
     }
 
     pub fn set_fault(&self, ip: Ipv4Addr, profile: FaultProfile) -> Result<(), String> {
@@ -754,6 +847,7 @@ impl TrafficLimiter {
         }
 
         let rules = Arc::clone(&self.rules);
+        let rules_v6 = Arc::clone(&self.rules_v6);
         let fault_profiles = Arc::clone(&self.fault_profiles);
         let inspected_hosts = Arc::clone(&self.inspected_hosts);
         let inspected_v6_hosts = Arc::clone(&self.inspected_v6_hosts);
@@ -767,6 +861,7 @@ impl TrafficLimiter {
         let handle = thread::spawn(move || {
             run_windivert_loop(
                 rules,
+                rules_v6,
                 fault_profiles,
                 inspected_hosts,
                 inspected_v6_hosts,
@@ -800,6 +895,26 @@ fn collect_target_ips(
         }
     }
     for ip in inspected_hosts.read().iter() {
+        if seen.insert(*ip) {
+            ips.push(*ip);
+        }
+    }
+    ips.sort();
+    ips
+}
+
+fn collect_v6_target_ips(
+    rules_v6: &RwLock<HashMap<Ipv6Addr, HostLimitRule>>,
+    inspected_v6_hosts: &RwLock<HashSet<Ipv6Addr>>,
+) -> Vec<Ipv6Addr> {
+    let mut seen = HashSet::new();
+    let mut ips = Vec::new();
+    for ip in rules_v6.read().keys() {
+        if seen.insert(*ip) {
+            ips.push(*ip);
+        }
+    }
+    for ip in inspected_v6_hosts.read().iter() {
         if seen.insert(*ip) {
             ips.push(*ip);
         }
@@ -924,6 +1039,181 @@ fn observe_ipv4_slice(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardingDecision {
+    Forward,
+    Delay(Duration),
+    Drop,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ipv6HeaderWalk {
+    src_ip: Ipv6Addr,
+    dst_ip: Ipv6Addr,
+    next_hdr: u8,
+    l4_offset: usize,
+    total_len: usize,
+    frag_non_initial: bool,
+    frag_more: bool,
+}
+
+fn is_ipv6_ext_header(next_hdr: u8) -> bool {
+    matches!(next_hdr, 0 | 43 | 44 | 51 | 60)
+}
+
+fn walk_ipv6_headers(pkt: &[u8]) -> Option<Ipv6HeaderWalk> {
+    if pkt.len() < 40 || ((pkt[0] >> 4) & 0x0f) != 6 {
+        return None;
+    }
+    let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
+    let total_expected = 40usize.saturating_add(payload_len);
+    if pkt.len() < total_expected {
+        return None;
+    }
+    let pkt = &pkt[..total_expected];
+
+    let mut src_octets = [0u8; 16];
+    let mut dst_octets = [0u8; 16];
+    src_octets.copy_from_slice(&pkt[8..24]);
+    dst_octets.copy_from_slice(&pkt[24..40]);
+    let src_ip = Ipv6Addr::from(src_octets);
+    let dst_ip = Ipv6Addr::from(dst_octets);
+
+    let mut next_hdr = pkt[6];
+    let mut offset = 40usize;
+    let mut frag_non_initial = false;
+    let mut frag_more = false;
+
+    for _ in 0..8 {
+        match next_hdr {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60)
+            0 | 43 | 60 => {
+                if offset + 8 > pkt.len() {
+                    return None;
+                }
+                let hdr_len = (pkt[offset + 1] as usize + 1) * 8;
+                next_hdr = pkt[offset];
+                if offset + hdr_len > pkt.len() {
+                    return None;
+                }
+                offset += hdr_len;
+            }
+            // Fragment Header (44)
+            44 => {
+                if offset + 8 > pkt.len() {
+                    return None;
+                }
+                let frag_field = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
+                let frag_offset = frag_field >> 3;
+                let more_frags = (frag_field & 0x0001) != 0;
+                next_hdr = pkt[offset];
+                offset += 8;
+                if frag_offset != 0 {
+                    frag_non_initial = true;
+                }
+                if more_frags {
+                    frag_more = true;
+                }
+            }
+            // Authentication Header (51)
+            51 => {
+                if offset + 8 > pkt.len() {
+                    return None;
+                }
+                let hdr_len = (pkt[offset + 1] as usize + 2) * 4;
+                next_hdr = pkt[offset];
+                if offset + hdr_len > pkt.len() {
+                    return None;
+                }
+                offset += hdr_len;
+            }
+            _ => break,
+        }
+    }
+
+    // Reject excessive (>8) extension-header chains fail-closed.
+    if is_ipv6_ext_header(next_hdr) {
+        return None;
+    }
+
+    Some(Ipv6HeaderWalk {
+        src_ip,
+        dst_ip,
+        next_hdr,
+        l4_offset: offset,
+        total_len: pkt.len(),
+        frag_non_initial,
+        frag_more,
+    })
+}
+
+pub fn evaluate_v6_forwarding_decision(
+    pkt: &[u8],
+    rules_v6: &HashMap<Ipv6Addr, HostLimitRule>,
+) -> ForwardingDecision {
+    let Some(walk) = walk_ipv6_headers(pkt) else {
+        return ForwardingDecision::Forward;
+    };
+
+    // Layer 2 + Layer 1 framing overhead: 38 bytes
+    let pkt_bits = ((walk.total_len as u64) + 38) * 8;
+    let is_tcp_control = if walk.next_hdr == 6
+        && !walk.frag_non_initial
+        && walk.total_len >= walk.l4_offset + 20
+    {
+        let tcp_offset = (((pkt[walk.l4_offset + 12] >> 4) & 0x0f) * 4) as usize;
+        let flags = pkt[walk.l4_offset + 13];
+        let has_ack = (flags & 0x10) != 0;
+        let has_syn = (flags & 0x02) != 0;
+        let has_fin = (flags & 0x01) != 0;
+        let has_rst = (flags & 0x04) != 0;
+        let is_pure_ack =
+            has_ack && !has_syn && !has_fin && (walk.total_len <= (walk.l4_offset + tcp_offset));
+        is_pure_ack || has_syn || has_rst
+    } else {
+        false
+    };
+
+    let mut pacing_delay = Duration::ZERO;
+    if let Some(rule) = rules_v6.get(&walk.src_ip) {
+        if rule.direction.includes_outgoing() {
+            if rule.blocked {
+                return ForwardingDecision::Drop;
+            } else if !is_tcp_control {
+                if let Some(ref bucket) = rule.ul_bucket {
+                    match bucket.consume_or_wait(pkt_bits) {
+                        TokenResult::Immediate => {}
+                        TokenResult::Delay(d) => pacing_delay = pacing_delay.max(d),
+                        TokenResult::Drop => return ForwardingDecision::Drop,
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(rule) = rules_v6.get(&walk.dst_ip) {
+        if rule.direction.includes_incoming() {
+            if rule.blocked {
+                return ForwardingDecision::Drop;
+            } else if !is_tcp_control {
+                if let Some(ref bucket) = rule.dl_bucket {
+                    match bucket.consume_or_wait(pkt_bits) {
+                        TokenResult::Immediate => {}
+                        TokenResult::Delay(d) => pacing_delay = pacing_delay.max(d),
+                        TokenResult::Drop => return ForwardingDecision::Drop,
+                    }
+                }
+            }
+        }
+    }
+
+    if pacing_delay.is_zero() {
+        ForwardingDecision::Forward
+    } else {
+        ForwardingDecision::Delay(pacing_delay)
+    }
+}
+
 /// Parses an IPv6 packet slice, safely walking IPv6 extension headers and fragment markers,
 /// and feeds TCP/UDP/DNS/TLS/QUIC intelligence into `CorrelationEngine`.
 fn observe_ipv6_slice(
@@ -935,75 +1225,37 @@ fn observe_ipv6_slice(
     tls_reassembler: &parking_lot::Mutex<TcpHandshakeReassembler>,
     correlation: Option<&CorrelationEngine>,
 ) -> bool {
-    if pkt.len() < 40 || ((pkt[0] >> 4) & 0x0f) != 6 {
-        return false;
-    }
-    let payload_len = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-    let total_expected = 40usize.saturating_add(payload_len);
-    let pkt = if pkt.len() >= total_expected {
-        &pkt[..total_expected]
-    } else {
+    let Some(walk) = walk_ipv6_headers(pkt) else {
         return false;
     };
+    let pkt = &pkt[..walk.total_len];
+    let src_ip = walk.src_ip;
+    let dst_ip = walk.dst_ip;
+    let next_hdr = walk.next_hdr;
+    let offset = walk.l4_offset;
 
-    let mut src_octets = [0u8; 16];
-    let mut dst_octets = [0u8; 16];
-    src_octets.copy_from_slice(&pkt[8..24]);
-    dst_octets.copy_from_slice(&pkt[24..40]);
-    let src_ip = Ipv6Addr::from(src_octets);
-    let dst_ip = Ipv6Addr::from(dst_octets);
-
-    let mut next_hdr = pkt[6];
-    let mut offset = 40usize;
-    let mut fragmented_non_initial = false;
-
-    for _ in 0..8 {
-        match next_hdr {
-            // Hop-by-Hop (0), Routing (43), Destination Options (60)
-            0 | 43 | 60 => {
-                if offset + 8 > pkt.len() {
-                    return false;
-                }
-                let hdr_len = (pkt[offset + 1] as usize + 1) * 8;
-                next_hdr = pkt[offset];
-                if offset + hdr_len > pkt.len() {
-                    return false;
-                }
-                offset += hdr_len;
-            }
-            // Fragment Header (44)
-            44 => {
-                if offset + 8 > pkt.len() {
-                    return false;
-                }
-                let frag_field = u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]);
-                let frag_offset = frag_field >> 3;
-                let more_frags = (frag_field & 0x0001) != 0;
-                next_hdr = pkt[offset];
-                offset += 8;
-                if frag_offset != 0 || more_frags {
-                    fragmented_non_initial = true;
-                }
-            }
-            // Authentication Header (51)
-            51 => {
-                if offset + 8 > pkt.len() {
-                    return false;
-                }
-                let hdr_len = (pkt[offset + 1] as usize + 2) * 4;
-                next_hdr = pkt[offset];
-                if offset + hdr_len > pkt.len() {
-                    return false;
-                }
-                offset += hdr_len;
-            }
-            _ => break,
-        }
+    // Enforce managed-device filtering when an explicit IPv6 target list is active.
+    if !managed_v6_ips.is_empty()
+        && !managed_v6_ips.contains(&src_ip)
+        && !managed_v6_ips.contains(&dst_ip)
+    {
+        return true;
     }
 
-    if fragmented_non_initial {
-        // Record L3 flow byte count without misparsing non-initial fragments as L4 headers.
-        let is_inbound = managed_v6_ips.contains(&dst_ip) && !managed_v6_ips.contains(&src_ip);
+    let is_inbound = managed_v6_ips.contains(&dst_ip) && !managed_v6_ips.contains(&src_ip);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let v6_dir = if is_inbound {
+        FlowDirection::Inbound
+    } else {
+        FlowDirection::Outbound
+    };
+
+    // Handle non-initial fragments and non-L4 / encrypted extension headers (No Next Header 59,
+    // ESP 50, Mobility 135, HIP 139, Shim6 140) without misparsing payload as TCP/UDP.
+    if walk.frag_non_initial || matches!(next_hdr, 50 | 59 | 135 | 139 | 140) {
         let (managed_ip, remote_ip) = if is_inbound {
             (dst_ip, src_ip)
         } else {
@@ -1021,10 +1273,40 @@ fn observe_ipv6_slice(
                 pkt.len() as u64,
             );
         }
+        let v6_key = FlowKey {
+            src_ip: IpAddr::V6(src_ip),
+            dst_ip: IpAddr::V6(dst_ip),
+            src_port: 0,
+            dst_port: 0,
+            proto: next_hdr,
+        };
+        tracker
+            .write()
+            .record_packet(&v6_key, pkt.len() as u64, v6_dir, now_unix);
         return true;
     }
 
-    let (src_port, dst_port) = if (next_hdr == 6 || next_hdr == 17) && pkt.len() >= offset + 4 {
+    // Validate TCP / UDP L4 headers fail-closed before recording flows.
+    let (src_port, dst_port) = if next_hdr == 6 {
+        if pkt.len() < offset + 20 {
+            return false;
+        }
+        let tcp_offset = (((pkt[offset + 12] >> 4) & 0x0f) * 4) as usize;
+        if tcp_offset < 20 || offset + tcp_offset > pkt.len() {
+            return false;
+        }
+        (
+            u16::from_be_bytes([pkt[offset], pkt[offset + 1]]),
+            u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]),
+        )
+    } else if next_hdr == 17 {
+        if pkt.len() < offset + 8 {
+            return false;
+        }
+        let udp_len = u16::from_be_bytes([pkt[offset + 4], pkt[offset + 5]]) as usize;
+        if udp_len < 8 || offset + udp_len > pkt.len() {
+            return false;
+        }
         (
             u16::from_be_bytes([pkt[offset], pkt[offset + 1]]),
             u16::from_be_bytes([pkt[offset + 2], pkt[offset + 3]]),
@@ -1033,7 +1315,6 @@ fn observe_ipv6_slice(
         (0, 0)
     };
 
-    let is_inbound = managed_v6_ips.contains(&dst_ip) && !managed_v6_ips.contains(&src_ip);
     let (managed_ip, managed_port, remote_ip, remote_port) = if is_inbound {
         (dst_ip, dst_port, src_ip, src_port)
     } else {
@@ -1051,10 +1332,6 @@ fn observe_ipv6_slice(
     if let Some(corr) = correlation {
         corr.record_packet_flow(tuple.clone(), pkt.len() as u64);
     }
-    let now_unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
     let v6_key = FlowKey {
         src_ip: IpAddr::V6(src_ip),
         dst_ip: IpAddr::V6(dst_ip),
@@ -1062,62 +1339,62 @@ fn observe_ipv6_slice(
         dst_port,
         proto: next_hdr,
     };
-    let v6_dir = if is_inbound {
-        FlowDirection::Inbound
-    } else {
-        FlowDirection::Outbound
-    };
     tracker
         .write()
         .record_packet(&v6_key, pkt.len() as u64, v6_dir, now_unix);
 
-    if next_hdr == 17 && (src_port == 53 || dst_port == 53) && pkt.len() >= offset + 8 {
-        let udp_payload = &pkt[offset + 8..];
-        if let Some(obs) = crate::monitor::dns_dissector::DnsDissector::parse_message(udp_payload) {
-            if let Some(alert) = dns_engine.lock().evaluate_domain(&obs.qname) {
-                let mut alerts = dns_alerts.lock();
-                if alerts.len() >= 100 {
-                    alerts.remove(0);
+    // Only dissect L4 application handshakes on unfragmented packets.
+    if !walk.frag_more {
+        if next_hdr == 17 && (src_port == 53 || dst_port == 53) {
+            let udp_payload = &pkt[offset + 8..];
+            if let Some(obs) =
+                crate::monitor::dns_dissector::DnsDissector::parse_message(udp_payload)
+            {
+                if let Some(alert) = dns_engine.lock().evaluate_domain(&obs.qname) {
+                    let mut alerts = dns_alerts.lock();
+                    if alerts.len() >= 100 {
+                        alerts.remove(0);
+                    }
+                    alerts.push(alert);
                 }
-                alerts.push(alert);
-            }
-            if let Some(corr) = correlation {
-                let dns_host = if dst_port == 53 { src_ip } else { dst_ip };
-                corr.record_dns(IpAddr::V6(dns_host), &obs, false);
-            }
-        }
-    } else if next_hdr == 6 && pkt.len() >= offset + 20 {
-        let tcp_offset = (((pkt[offset + 12] >> 4) & 0x0f) * 4) as usize;
-        let seq = u32::from_be_bytes([
-            pkt[offset + 4],
-            pkt[offset + 5],
-            pkt[offset + 6],
-            pkt[offset + 7],
-        ]);
-        if tcp_offset >= 20 && pkt.len() > offset + tcp_offset {
-            let tcp_payload = &pkt[offset + tcp_offset..];
-            let flow_id = TcpFlowId {
-                src_ip: IpAddr::V6(src_ip),
-                src_port,
-                dst_ip: IpAddr::V6(dst_ip),
-                dst_port,
-            };
-            if let Some(meta) = tls_reassembler.lock().feed_segment_with_seq(
-                flow_id,
-                seq,
-                tcp_payload,
-                Instant::now(),
-            ) {
                 if let Some(corr) = correlation {
-                    corr.record_tls_handshake(tuple, &meta, "tls");
+                    let dns_host = if dst_port == 53 { src_ip } else { dst_ip };
+                    corr.record_dns(IpAddr::V6(dns_host), &obs, false);
                 }
             }
-        }
-    } else if next_hdr == 17 && (dst_port == 443 || src_port == 443) && pkt.len() >= offset + 8 {
-        let udp_payload = &pkt[offset + 8..];
-        if let Some(quic_meta) = QuicDissector::parse_packet(udp_payload) {
-            if let Some(corr) = correlation {
-                corr.record_quic_metadata(tuple, &quic_meta);
+        } else if next_hdr == 6 {
+            let tcp_offset = (((pkt[offset + 12] >> 4) & 0x0f) * 4) as usize;
+            let seq = u32::from_be_bytes([
+                pkt[offset + 4],
+                pkt[offset + 5],
+                pkt[offset + 6],
+                pkt[offset + 7],
+            ]);
+            if pkt.len() > offset + tcp_offset {
+                let tcp_payload = &pkt[offset + tcp_offset..];
+                let flow_id = TcpFlowId {
+                    src_ip: IpAddr::V6(src_ip),
+                    src_port,
+                    dst_ip: IpAddr::V6(dst_ip),
+                    dst_port,
+                };
+                if let Some(meta) = tls_reassembler.lock().feed_segment_with_seq(
+                    flow_id,
+                    seq,
+                    tcp_payload,
+                    Instant::now(),
+                ) {
+                    if let Some(corr) = correlation {
+                        corr.record_tls_handshake(tuple, &meta, "tls");
+                    }
+                }
+            }
+        } else if next_hdr == 17 && (dst_port == 443 || src_port == 443) {
+            let udp_payload = &pkt[offset + 8..];
+            if let Some(quic_meta) = QuicDissector::parse_packet(udp_payload) {
+                if let Some(corr) = correlation {
+                    corr.record_quic_metadata(tuple, &quic_meta);
+                }
             }
         }
     }
@@ -1166,6 +1443,7 @@ impl Ord for DelayedPacket {
 #[allow(clippy::too_many_arguments)]
 fn run_windivert_loop(
     rules: Arc<RwLock<HashMap<Ipv4Addr, HostLimitRule>>>,
+    rules_v6: Arc<RwLock<HashMap<Ipv6Addr, HostLimitRule>>>,
     fault_profiles: Arc<RwLock<HashMap<Ipv4Addr, FaultProfile>>>,
     inspected_hosts: Arc<RwLock<HashSet<Ipv4Addr>>>,
     inspected_v6_hosts: Arc<RwLock<HashSet<Ipv6Addr>>>,
@@ -1419,8 +1697,7 @@ fn run_windivert_loop(
         // Open WinDivert on forward layer: layer 1 = NETWORK_FORWARD
         // Build scoped target filter to prevent capturing unrelated Hyper-V, VPN, or ICS traffic
         let target_ips = collect_target_ips(&rules, &fault_profiles, &inspected_hosts);
-        let mut target_v6: Vec<Ipv6Addr> = inspected_v6_hosts.read().iter().copied().collect();
-        target_v6.sort();
+        let target_v6 = collect_v6_target_ips(&rules_v6, &inspected_v6_hosts);
         let filter_str = build_target_filter_dual(&target_ips, &target_v6);
         *LAST_OPENED_FILTER.lock() = Some(filter_str.clone());
         let filter = match CString::new(filter_str.as_str()) {
@@ -1498,10 +1775,35 @@ fn run_windivert_loop(
             if version != 4 {
                 if version == 6 {
                     // Enqueue IPv6 packet for asynchronous inspection without blocking forwarding.
-                    let _ = inspection_pipeline.try_enqueue(&packet_buf[..read_len as usize]);
+                    let pkt_slice = &packet_buf[..read_len as usize];
+                    let _ = inspection_pipeline.try_enqueue(pkt_slice);
+                    let decision = {
+                        let map_v6 = rules_v6.read();
+                        evaluate_v6_forwarding_decision(pkt_slice, &map_v6)
+                    };
+                    match decision {
+                        ForwardingDecision::Drop => {
+                            POLICY_DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        ForwardingDecision::Delay(delay) => {
+                            delay_seq = delay_seq.wrapping_add(1);
+                            if delay_tx
+                                .try_send(DelayedPacket {
+                                    data: pkt_slice.to_vec(),
+                                    addr: addr_buf,
+                                    send_at: Instant::now() + delay,
+                                    seq: delay_seq,
+                                })
+                                .is_err()
+                            {
+                                QUEUE_DROP_COUNT.fetch_add(1, Ordering::Relaxed);
+                            }
+                            continue;
+                        }
+                        ForwardingDecision::Forward => {}
+                    }
                 }
-                // Forward non-IPv4 (such as IPv6) unchanged so host IPv6 connectivity is preserved.
-                // (Target-specific IPv6 bandwidth shaping is currently not implemented).
                 unsafe {
                     send_packet_checked(
                         send_fn,

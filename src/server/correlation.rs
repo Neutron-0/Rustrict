@@ -74,6 +74,46 @@ impl Default for CorrelationConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CapabilityReport {
+    pub ipv4_inspection: bool,
+    pub ipv4_shaping: bool,
+    pub ipv6_inspection: bool,
+    pub ipv6_shaping: bool,
+    pub tcp_attribution_mode: String,
+    pub udp_attribution_mode: String,
+    pub parsed_metadata_protocols: Vec<String>,
+    pub decrypted_lab_protocols: Vec<String>,
+    pub unsupported_protocols: Vec<String>,
+    pub telemetry_scope: String,
+}
+
+impl CapabilityReport {
+    pub fn current() -> Self {
+        Self {
+            ipv4_inspection: true,
+            ipv4_shaping: true,
+            ipv6_inspection: true,
+            ipv6_shaping: true,
+            tcp_attribution_mode: "verified_remote_tcp_attribution".to_string(),
+            udp_attribution_mode: "local_udp_bindings_only".to_string(),
+            parsed_metadata_protocols: vec![
+                "tcp_tls_clienthello_sni_alpn_ja3_ja4".to_string(),
+                "udp_dns_qname_a_aaaa_cname".to_string(),
+                "udp_quic_initial_dcid_scid_sni_alpn".to_string(),
+            ],
+            decrypted_lab_protocols: vec!["lab_only_loopback_allowlisted_https".to_string()],
+            unsupported_protocols: vec![
+                "general_transparent_tls_decryption".to_string(),
+                "arbitrary_udp_payloads".to_string(),
+                "quic_application_payloads".to_string(),
+                "ndp_or_ra_spoofing".to_string(),
+            ],
+            telemetry_scope: "production_safe_metadata_only".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CorrelationSnapshot {
     pub flows: Vec<CorrelatedFlowState>,
@@ -87,6 +127,16 @@ pub struct CorrelationSnapshot {
     pub inspection_metrics: Option<InspectionMetricsSnapshot>,
     #[serde(default)]
     pub forwarding_metrics: ForwardingMetricsSnapshot,
+    #[serde(default)]
+    pub ipv4_flow_count: usize,
+    #[serde(default)]
+    pub ipv6_flow_count: usize,
+    #[serde(default)]
+    pub tcp_flow_count: usize,
+    #[serde(default)]
+    pub udp_flow_count: usize,
+    #[serde(default)]
+    pub capability_report: CapabilityReport,
 }
 
 struct InnerState {
@@ -649,6 +699,16 @@ impl CorrelationEngine {
             .read()
             .as_ref()
             .map(|m| m.snapshot());
+        let ipv4_flow_count = flows
+            .iter()
+            .filter(|f| f.tuple.managed_ip.is_ipv4())
+            .count();
+        let ipv6_flow_count = flows
+            .iter()
+            .filter(|f| f.tuple.managed_ip.is_ipv6())
+            .count();
+        let tcp_flow_count = flows.iter().filter(|f| f.tuple.protocol == 6).count();
+        let udp_flow_count = flows.iter().filter(|f| f.tuple.protocol == 17).count();
         CorrelationSnapshot {
             flows,
             recent_events: inner.recent_events.iter().cloned().collect(),
@@ -658,6 +718,11 @@ impl CorrelationEngine {
             snapshot_timestamp_ms: now_ms(),
             inspection_metrics,
             forwarding_metrics: forwarding_metrics_snapshot(),
+            ipv4_flow_count,
+            ipv6_flow_count,
+            tcp_flow_count,
+            udp_flow_count,
+            capability_report: CapabilityReport::current(),
         }
     }
 }

@@ -39,7 +39,7 @@ jobs:
       - name: Run Security Audit
         run: |
           cargo install cargo-audit --locked
-          cargo audit
+          cargo audit -D unsound -D yanked
 
   test:
     name: Test Suite (Stable)
